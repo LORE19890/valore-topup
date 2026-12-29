@@ -1,0 +1,5 @@
+# Never upload customer data or local secrets to GitHub.
+data/
+node_modules/
+*.log
+.env
