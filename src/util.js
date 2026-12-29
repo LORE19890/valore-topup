@@ -34,18 +34,6 @@ function isEmail(s) {
   return typeof s === 'string' && s.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s.trim());
 }
 
-function toKobo(naira) {
-  const n = Number(naira);
-  if (!Number.isFinite(n)) return null;
-  return Math.round(n * 100);
-}
-
-function fmtKobo(kobo) {
-  const sign = kobo < 0 ? '-' : '';
-  const v = Math.abs(kobo) / 100;
-  return `${sign}₦${v.toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-
 function randomDigits(len) {
   let out = '';
   for (let i = 0; i < len; i++) out += crypto.randomInt(0, 10).toString();
@@ -67,12 +55,15 @@ function maskTail(value, keep = 4) {
   return '•'.repeat(Math.min(8, s.length - keep)) + s.slice(-keep);
 }
 
-function csvCell(value) {
-  const s = value == null ? '' : String(value);
-  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+function genOtp(len = 6) {
+  return randomDigits(len);
+}
+
+function isValidOtp(s) {
+  return typeof s === 'string' && /^\d{6}$/.test(s);
 }
 
 module.exports = {
-  hashSecret, verifySecret, normalizePhone, isNigerianPhone, isEmail, toKobo, fmtKobo,
-  randomDigits, randomHex, makeRef, maskTail, csvCell,
+  hashSecret, verifySecret, normalizePhone, isNigerianPhone, isEmail,
+  randomDigits, randomHex, makeRef, maskTail, genOtp, isValidOtp,
 };

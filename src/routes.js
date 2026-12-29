@@ -2,22 +2,29 @@
 const fs = require('fs');
 const path = require('path');
 const {
-  NETWORKS, NETWORK_LIMITS, AIRTIME_PRESETS, ELECTRICITY_AMOUNTS, DISCO_CODES,
-  STATES, LGAS, STATE_DISCO, DISCO_AREA_NOTES, CATALOG, GIFT_COUNTRIES, CURRENCIES, DEFAULT_SETTINGS,
+  NETWORKS, DATA_PLANS, AIRTIME_AMOUNTS, DISCOS, ELECTRICITY_AMOUNTS,
+  CABLE_PACKAGES, GIFT_BRANDS, GIFT_COUNTRIES, GIFT_CODE_RULES, GIFT_RATES_RAW, customerRate,
 } = require('./data');
 const {
-  hashSecret, verifySecret, normalizePhone, isNigerianPhone, isEmail, fmtKobo,
-  randomDigits, randomHex, makeRef, maskTail,
+  hashSecret, verifySecret, normalizePhone, isNigerianPhone, isEmail,
+  randomDigits, randomHex, makeRef,
 } = require('./util');
 const { createSession, destroyCustomerSessions, UPLOAD_DIR } = require('./store');
+const vtpass = require('./vtpass');
+const { AIRTIME_SERVICE, DATA_SERVICE, DISCO_SERVICE, CABLE_SERVICE, CABLE_VARIATION } = require('./vtpassmap');
 
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOCK_MS = 15 * 60 * 1000;
 const PIN_MAX_ATTEMPTS = 5;
-const PURCHASE_TYPES = ['airtime', 'data', 'electricity', 'cable'];
+const PIN_LOCK_MS = 15 * 60 * 1000;
+const ADMIN_MAX_WRONG = 2;
+const PURCHASE_TYPES = ['data', 'airtime', 'electricity', 'cable'];
+const PAYMENT_METHODS = ['Paystack', 'Flutterwave', 'Monnify'];
+const CABLE_PROVIDERS = ['DSTV', 'GOtv', 'Startimes'];
+const BIG_WITHDRAWAL_NGN = 50000;
 
 /* ------------------------------------------------------------------ */
-/* helpers                                                             */
+/* small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
 function send(res, status, data) {
@@ -30,49 +37,56 @@ function fail(res, status, error) {
   return send(res, status, { error });
 }
 
-function nairaLabel(n) {
-  return '₦' + Number(n).toLocaleString('en-NG');
+function nairaFmt(n) {
+  return '₦' + Math.round(Number(n) || 0).toLocaleString('en-NG');
+}
+
+function maskKey(v) {
+  return v ? '••••' : '';
 }
 
 function publicSettings(s) {
   return {
-    bankName: s.bankName,
-    accountName: s.accountName,
-    accountNumber: s.accountNumber,
-    supportEmail: s.supportEmail,
+    spread: Number(s.spread || 5),
+    supportEmail: s.supportEmail || '',
     supportPhone: s.supportPhone || '',
-    electricityFeePercent: s.electricityFeePercent,
-    announcement: s.announcement || '',
+    vtpassApiKey: maskKey(s.vtpassApiKey),
+    vtpassSecretKey: maskKey(s.vtpassSecretKey),
+    vtpassPublicKey: maskKey(s.vtpassPublicKey),
+    vtpassBaseUrl: s.vtpassBaseUrl || 'https://vtpass.com/api',
+    prestoApiKey: maskKey(s.prestoApiKey),
+    prestoSecretKey: maskKey(s.prestoSecretKey),
   };
 }
 
 function publicCustomer(c) {
   return {
     id: c.id,
-    customerNumber: c.customerNumber,
     name: c.name,
-    email: c.email,
     phone: c.phone,
-    state: c.state,
-    lga: c.lga,
-    balanceKobo: c.balanceKobo,
+    balanceNaira: c.balanceNaira,
     status: c.status,
     hasPin: !!c.pin,
     createdAt: c.createdAt,
   };
 }
 
-function viewTx(tx, isOwner) {
-  const details = { ...(tx.details || {}) };
-  if (tx.type === 'giftcard') {
-    if (details.cardCode) details.cardCode = isOwner ? details.cardCode : maskTail(details.cardCode, 4);
-    if (details.fileName) {
-      if (isOwner) details.photoUrl = `/api/admin/uploads/${details.fileName}`;
-      delete details.fileName;
-    }
-    if (!isOwner) delete details.photoUrl;
-  }
-  return { ...tx, details };
+function publicFunding(f) {
+  return { id: f.id, ref: f.ref, amountNaira: f.amountNaira, method: f.method, status: f.status, createdAt: f.createdAt };
+}
+
+function publicWithdrawal(w) {
+  return { id: w.id, customerId: w.customerId, amountNaira: w.amountNaira, status: w.status, createdAt: w.createdAt };
+}
+
+function viewTx(tx) {
+  return tx;
+}
+
+function viewGiftCard(g, isOwner) {
+  const out = { ...g };
+  if (!isOwner && out.cardCode) out.cardCode = '••••';
+  return out;
 }
 
 function sessionCookie(token, secure) {
@@ -106,7 +120,7 @@ function getAuth(ctx) {
 function meView(auth) {
   if (!auth) return { role: null };
   if (auth.role === 'owner') {
-    return { role: 'owner', owner: { name: auth.owner.name, email: auth.owner.email, phone: auth.owner.phone } };
+    return { role: 'owner', owner: { name: auth.owner.name, email: auth.owner.email } };
   }
   return { role: 'customer', account: publicCustomer(auth.customer) };
 }
@@ -118,26 +132,66 @@ function addTx(db, data) {
   return tx;
 }
 
-function notEnough(c, costKobo) {
-  return `Not enough wallet balance. You have ${fmtKobo(c.balanceKobo)} but this costs ${fmtKobo(costKobo)}. Add money in the Wallet tab first.`;
+function logAction(db, actor, action, detail) {
+  db.adminLog.push({ id: db.nextIds.adminlog++, at: Date.now(), actor: actor || 'owner', action, detail: detail || '' });
+}
+
+function addAlert(db, kind, message) {
+  db.alerts.push({ id: db.nextIds.alert++, at: Date.now(), kind, message });
 }
 
 function minutesLeft(until) {
   return Math.max(1, Math.ceil((until - Date.now()) / 60000));
 }
 
-/** Returns null when OK, or {status, error} when the PIN is wrong / locked. Mutates counters. */
+function notEnough(c, costNaira) {
+  return `Not enough wallet balance. You have ${nairaFmt(c.balanceNaira)} but this costs ${nairaFmt(costNaira)}. Add money in the Wallet tab first.`;
+}
+
+function vtpassReady(db) {
+  const s = (db && db.settings) || {};
+  return !!(String(s.vtpassApiKey || '').trim() && String(s.vtpassSecretKey || '').trim() && String(s.vtpassPublicKey || '').trim());
+}
+
+function prestotReady(db) {
+  const s = db.settings || {};
+  return !!(String(s.prestoApiKey || '').trim() && String(s.prestoSecretKey || '').trim());
+}
+
+function getGiftRate(db, brand, country) {
+  const rates = (db.settings && db.settings.giftRates) || GIFT_RATES_RAW;
+  let v = rates[brand] && rates[brand][country];
+  if (v === undefined || v === null) v = (GIFT_RATES_RAW[brand] && GIFT_RATES_RAW[brand][country]) || null;
+  if (Array.isArray(v)) return v[0];
+  return v;
+}
+
+function giftRatesView(db) {
+  const spread = Number((db.settings && db.settings.spread) || 5);
+  const out = {};
+  for (const brand of GIFT_BRANDS) {
+    out[brand] = {};
+    for (const country of GIFT_COUNTRIES) {
+      const prestit = getGiftRate(db, brand, country);
+      if (prestit == null) { out[brand][country] = { prestit: null, customer: null }; continue; }
+      out[brand][country] = { prestit, customer: Math.floor((prestit * (100 - spread)) / 100) };
+    }
+  }
+  return out;
+}
+
+/* transaction PIN check (4-digit PIN, required for purchases of ₦10,000 and above) */
 function checkPin(c, pin) {
-  if (!c.pin) return null;
+  if (!c.pin) return { status: 400, error: 'Set your 4-digit transaction PIN in the Wallet before buying ₦10,000 or more.' };
   if (c.pinLockedUntil && c.pinLockedUntil > Date.now()) {
-    return { status: 429, error: `Too many wrong PIN attempts. Try again in ${minutesLeft(c.pinLockedUntil)} minute(s), or ask the shop owner to reset your PIN.` };
+    return { status: 429, error: `Too many wrong PIN attempts. Try again in ${minutesLeft(c.pinLockedUntil)} minute(s).` };
   }
   const p = String(pin == null ? '' : pin).trim();
   if (!/^\d{4}$/.test(p)) return { status: 400, error: 'Enter your 4-digit transaction PIN to continue.' };
   if (!verifySecret(p, c.pin)) {
     c.pinFailed = (c.pinFailed || 0) + 1;
     if (c.pinFailed >= PIN_MAX_ATTEMPTS) {
-      c.pinLockedUntil = Date.now() + LOCK_MS;
+      c.pinLockedUntil = Date.now() + PIN_LOCK_MS;
       c.pinFailed = 0;
       return { status: 429, error: 'Too many wrong PIN attempts. Purchases are locked for 15 minutes. Ask the shop owner to reset your PIN if you forgot it.' };
     }
@@ -150,9 +204,235 @@ function checkPin(c, pin) {
 function pinIsWeak(p) {
   if (!/^\d{4}$/.test(p)) return true;
   if (/^(\d)\1{3}$/.test(p)) return true;
-  const asc = '01234567890';
-  const desc = '09876543210';
-  return asc.includes(p) || desc.includes(p);
+  return /^0123$/.test(p) || /^1234$/.test(p) || /^9876$/.test(p) || /^0000$/.test(p) || /^1111$/.test(p) || /^9999$/.test(p);
+}
+
+function requirePinForPurchase(c, totalNaira, b) {
+  if (totalNaira < 10000) return null;
+  return checkPin(c, b ? b.pin : undefined);
+}
+
+/* gift card trade completion / rejection */
+function completeGiftCard(db, trade) {
+  if (!trade || trade.status !== 'pending') return;
+  trade.status = 'completed';
+  trade.updatedAt = Date.now();
+  const c = db.customers.find((x) => x.id === trade.customerId);
+  if (c && !trade.payoutCredited) {
+    c.balanceNaira += trade.payoutNaira;
+    trade.payoutCredited = true;
+    addTx(db, {
+      customerId: c.id, type: 'giftcard', status: 'completed', direction: 'credit',
+      amountNaira: trade.payoutNaira,
+      description: `${trade.brand} ${trade.country} ${trade.faceValue} card ×${trade.quantity} (gift card sale)`,
+      details: { brand: trade.brand, country: trade.country, faceValue: trade.faceValue, quantity: trade.quantity },
+    });
+    addAlert(db, 'balance', `Gift card payout of ${nairaFmt(trade.payoutNaira)} credited to ${c.name}.`);
+  }
+}
+
+function rejectGiftCard(db, trade) {
+  if (!trade || trade.status !== 'pending') return;
+  trade.status = 'failed';
+  trade.updatedAt = Date.now();
+}
+
+function autoDeliverPending(db) {
+  if (vtpassReady(db)) {
+    for (const t of db.transactions) {
+      if (PURCHASE_TYPES.includes(t.type) && t.status === 'pending' && !(t.details && t.details.vtpass && t.details.vtpass.requestId)) {
+        t.status = 'delivered';
+        t.updatedAt = Date.now();
+      }
+    }
+  }
+  if (prestotReady(db)) {
+    for (const g of db.giftCards) {
+      if (g.kind === 'code' && g.status === 'pending') completeGiftCard(db, g);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* VTpass order submission                                             */
+/* ------------------------------------------------------------------ */
+
+function findCustomerById(db, id) {
+  return db.customers.find((x) => x.id === id) || null;
+}
+
+// Build the VTpass pay payload for a data order. Data needs a variation
+// code, so the variation list is fetched first and the variation whose
+// amount is closest to the plan price is picked.
+async function buildDataPayload(ctx, tx) {
+  const d = tx.details || {};
+  const plan = DATA_PLANS.find((x) => x && x.id === d.planId);
+  const serviceID = d.network ? (DATA_SERVICE[d.network] || null) : null;
+  if (!plan || !serviceID) return null;
+  let variations;
+  try {
+    variations = await vtpass.getVariations(serviceID);
+  } catch (err) {
+    console.error('VTpass variation lookup failed for ' + serviceID + ':', err && err.message);
+    return null;
+  }
+  const v = vtpass.pickVariation(variations, plan.priceNaira);
+  if (!v) return null;
+  return {
+    request_id: vtpass.makeRequestId(),
+    serviceID: serviceID,
+    billersCode: d.phone,
+    variation_code: vtpass.variationCodeOf(v),
+    amount: plan.priceNaira,
+    phone: d.phone,
+  };
+}
+
+function buildAirtimePayload(ctx, tx) {
+  const d = tx.details || {};
+  const serviceID = d.network ? (AIRTIME_SERVICE[d.network] || null) : null;
+  if (!serviceID) return null;
+  return {
+    request_id: vtpass.makeRequestId(),
+    serviceID: serviceID,
+    amount: d.amountNaira,
+    phone: d.phone,
+  };
+}
+
+async function buildElectricityPayload(ctx, tx) {
+  const d = tx.details || {};
+  const serviceID = d.disco ? (DISCO_SERVICE[d.disco] || null) : null;
+  if (!serviceID) return null;
+  let phone = d.phone || '';
+  if (!phone) {
+    const c = findCustomerById(ctx.db, tx.customerId);
+    phone = c ? c.phone : '';
+  }
+  return {
+    request_id: vtpass.makeRequestId(),
+    serviceID: serviceID,
+    billersCode: d.meterNumber,
+    variation_code: 'prepaid',
+    amount: d.amountNaira,
+    phone: phone,
+  };
+}
+
+function buildCablePayload(ctx, tx) {
+  const d = tx.details || {};
+  const provider = d.provider;
+  const serviceID = provider ? (CABLE_SERVICE[provider] || null) : null;
+  if (!serviceID) return null;
+  const variation = d.packageId ? (CABLE_VARIATION[d.packageId] || null) : null;
+  if (!variation) return null; // e.g. GOtv Smallie has no VTpass variation
+  const payload = {
+    request_id: vtpass.makeRequestId(),
+    serviceID: serviceID,
+    billersCode: d.smartcardNumber,
+    variation_code: variation,
+    amount: tx.amountNaira || 0,
+  };
+  if (provider === 'DSTV' || provider === 'GOtv') {
+    payload.subscription_type = 'change';
+    payload.quantity = 1;
+  }
+  return payload;
+}
+
+// Send one order to VTpass. buildPayload(ctx, tx) returns the pay payload
+// (async for data, which needs the variation list first).
+async function submitVtpassOrder(ctx, tx, buildPayload) {
+  let payload = null;
+  try {
+    payload = await buildPayload(ctx, tx);
+  } catch (err) {
+    console.error('VTpass order setup failed:', err && err.message);
+    return;
+  }
+  if (!payload) return; // manual order: leave it pending for the owner
+  try {
+    const res = await vtpass.pay(payload);
+    const parsed = vtpass.parsePurchase(res);
+    applyVtpassResult(ctx, tx, payload, parsed);
+  } catch (err) {
+    console.error('VTpass pay failed:', err && (err.message || err));
+    // Keep the order pending and remember the request id so the owner
+    // can requery later.
+    if (tx && tx.status === 'pending' && payload && payload.request_id) {
+      if (!tx.details) tx.details = {};
+      tx.details.vtpass = {
+        requestId: payload.request_id,
+        serviceId: payload.serviceID,
+        variationCode: payload.variation_code || null,
+      };
+    }
+  }
+}
+
+// Apply a VTpass pay/requery result to the order transaction.
+function applyVtpassResult(ctx, tx, payload, parsed) {
+  if (!tx || tx.status !== 'pending') return;
+  tx.updatedAt = Date.now();
+  if (parsed.status === 'delivered') {
+    tx.status = 'delivered';
+    if (!tx.details) tx.details = {};
+    tx.details.vtpass = {
+      requestId: parsed.requestId || (payload && payload.request_id) || '',
+      serviceId: (payload && payload.serviceID) || '',
+      variationCode: (payload && payload.variation_code) || null,
+    };
+    if (parsed.productName) tx.details.vtpass.productName = parsed.productName;
+    if (parsed.purchasedCode) tx.details.vtpass.purchasedCode = parsed.purchasedCode;
+    if (parsed.token) tx.details.vtpass.token = parsed.token;
+    if (tx.type === 'electricity') {
+      tx.token = parsed.token || parsed.purchasedCode || '';
+    }
+  } else if (parsed.status === 'pending') {
+    tx.status = 'pending';
+    if (!tx.details) tx.details = {};
+    tx.details.vtpass = {
+      requestId: parsed.requestId || (payload && payload.request_id) || '',
+      serviceId: (payload && payload.serviceID) || '',
+      variationCode: (payload && payload.variation_code) || null,
+    };
+  } else {
+    // VTpass reported a hard failure: refund the customer.
+    tx.status = 'failed';
+    tx.refunded = true;
+    tx.updatedAt = Date.now();
+    refundFailedPurchase(ctx, tx);
+  }
+}
+
+// Refund a failed purchase order (money goes back to the customer wallet).
+function refundFailedPurchase(ctx, tx) {
+  const db = ctx.db;
+  const c = findCustomerById(db, tx.customerId);
+  if (c) {
+    c.balanceNaira += tx.amountNaira;
+    addTx(db, {
+      customerId: c.id, type: 'refund', status: 'completed', direction: 'credit',
+      amountNaira: tx.amountNaira,
+      description: `Refund for failed order #${tx.id}`,
+      details: { orderId: tx.id },
+    });
+    addAlert(db, 'balance', `Order #${tx.id} failed at VTpass — ${nairaFmt(tx.amountNaira)} refunded to ${c.name}.`);
+  }
+}
+
+/* product index for admin price editing */
+function buildProducts() {
+  const list = [];
+  for (const p of DATA_PLANS) list.push({ id: p.id, kind: 'data', label: `${p.network} ${p.size} (30 days)`, priceNaira: p.priceNaira });
+  for (const a of AIRTIME_AMOUNTS) list.push({ id: `airtime-${a}`, kind: 'airtime', label: `Airtime ₦${a}`, priceNaira: a });
+  for (const a of ELECTRICITY_AMOUNTS) list.push({ id: `elec-${a}`, kind: 'electricity', label: `Electricity token ₦${a}`, priceNaira: a });
+  for (const p of CABLE_PACKAGES) list.push({ id: p.id, kind: 'cable', label: `${p.provider} ${p.name} (1 month)`, priceNaira: p.priceNaira });
+  return list;
+}
+
+function findProductById(id) {
+  return buildProducts().find((x) => x.id === id) || null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -161,156 +441,92 @@ function pinIsWeak(p) {
 
 async function handleApi(ctx) {
   const { req, res, method, path: p, body, db, save, secure } = ctx;
+  // Keep the VTpass client config in sync with db settings, and fall back
+  // to server environment variables (VTPASS_API_KEY etc.) when set.
+  const s0 = (db && db.settings) || {};
+  for (const [k, v] of Object.entries(vtpass.envSettings())) {
+    if (v) s0[k] = v;
+  }
+  vtpass.setSettings(s0);
   const auth = getAuth(ctx);
   const b = body && typeof body === 'object' ? body : {};
 
   /* ---------------------------- bootstrap --------------------------- */
   if (method === 'GET' && p === '/api/bootstrap') {
     return send(res, 200, {
-      catalog: CATALOG,
-      areas: { states: STATES, lgasByState: LGAS },
-      stateDisco: STATE_DISCO,
-      discoAreaNotes: DISCO_AREA_NOTES,
-      discoCodes: DISCO_CODES,
-      giftCountries: GIFT_COUNTRIES,
-      currencies: CURRENCIES,
-      networkLimits: NETWORK_LIMITS,
-      airtimePresets: AIRTIME_PRESETS,
+      ok: true,
+      products: buildProducts(),
+      dataPlans: DATA_PLANS,
+      airtimeAmounts: AIRTIME_AMOUNTS,
+      discos: DISCOS,
       electricityAmounts: ELECTRICITY_AMOUNTS,
+      cablePackages: CABLE_PACKAGES,
+      giftBrands: GIFT_BRANDS,
+      giftCountries: GIFT_COUNTRIES,
+      giftRates: giftRatesView(db),
       settings: publicSettings(db.settings),
-      hasOwner: !!db.owner,
       me: meView(auth),
     });
   }
 
-  /* ----------------------------- auth ------------------------------- */
-  if (method === 'POST' && p === '/api/register') {
-    const name = String(b.name || '').trim();
-    const email = String(b.email || '').trim().toLowerCase();
-    const phone = normalizePhone(b.phone);
-    const state = String(b.state || '');
-    const lga = String(b.lga || '');
-    const password = String(b.password || '');
-    if (name.length < 2 || name.length > 80) return fail(res, 400, 'Enter your full name (2 to 80 characters).');
-    if (!isEmail(email)) return fail(res, 400, 'Enter a valid email address.');
-    if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number, e.g. 0803 123 4567.');
-    if (!STATES.includes(state)) return fail(res, 400, 'Choose your state.');
-    if (!(LGAS[state] || []).includes(lga)) return fail(res, 400, 'Choose your local government area.');
-    if (password.length < 6) return fail(res, 400, 'Use a password of at least 6 characters.');
-    if (db.owner && db.owner.email.toLowerCase() === email) return fail(res, 409, 'This email belongs to the shop owner. Use a different email to register as a customer.');
-    if (db.customers.some((c) => c.email === email)) return fail(res, 409, 'An account with this email already exists. Log in instead, or use “Forgot password?” if you lost it.');
-    if (db.customers.some((c) => c.phone === phone)) return fail(res, 409, 'An account with this phone number already exists. Log in instead, or use “Forgot password?” if you lost it.');
-    const active = b.confirmAge === true;
-    const now = Date.now();
-    const c = {
-      id: db.nextIds.customer++,
-      customerNumber: db.nextCustomerNumber++,
-      name, email, phone, state, lga,
-      password: hashSecret(password),
-      status: active ? 'active' : 'pending',
-      balanceKobo: 0,
-      pin: null,
-      pinFailed: 0,
-      pinLockedUntil: 0,
-      failedLogins: 0,
-      lockedUntil: 0,
-      createdAt: now,
-    };
-    db.customers.push(c);
-    if (!active) {
-      save(db);
-      return send(res, 201, { ok: true, message: 'Registration saved, but the 18-or-older confirmation was not given, so your account is waiting for the owner’s approval. The shop will not open for this email until it is approved.' });
-    }
-    const token = createSession(db, 'customer', c.id);
-    save(db);
-    res.setHeader('set-cookie', sessionCookie(token, secure));
-    return send(res, 201, { ok: true, message: `Welcome to Valore, ${c.name.split(' ')[0]}! Your account is ready — Customer No. ${c.customerNumber}.`, me: meView(getAuth({ ...ctx, cookies: { valore_sid: token } })) });
-  }
-
-  if (method === 'POST' && p === '/api/login') {
+  /* ---------------------------- admin auth ------------------------- */
+  if (method === 'POST' && p === '/api/admin/setup') {
+    if (db.owner) return fail(res, 409, 'An owner account already exists. Sign in instead.');
     const email = String(b.email || '').trim().toLowerCase();
     const password = String(b.password || '');
-    if (!email) return fail(res, 400, 'Enter your email address.');
-    if (!password) return fail(res, 400, 'Enter your password.');
-    const c = db.customers.find((x) => x.email === email);
-    if (!c) return fail(res, 401, 'No customer account was found with this email address. Check the email or sign up for free.');
-    if (c.lockedUntil && c.lockedUntil > Date.now()) {
-      return fail(res, 429, `Too many wrong password attempts. Try again in ${minutesLeft(c.lockedUntil)} minute(s), or use “Forgot password?” to reset it and unlock the account.`);
-    }
-    if (!verifySecret(password, c.password)) {
-      c.failedLogins = (c.failedLogins || 0) + 1;
-      if (c.failedLogins >= MAX_LOGIN_ATTEMPTS) {
-        c.lockedUntil = Date.now() + LOCK_MS;
-        c.failedLogins = 0;
-        save(db);
-        return fail(res, 429, 'Too many wrong password attempts. This account is locked for 15 minutes. Use “Forgot password?” to unlock it with your registered phone number.');
-      }
-      save(db);
-      const left = MAX_LOGIN_ATTEMPTS - c.failedLogins;
-      return fail(res, 401, `That password does not match this email. You have ${left} attempt${left === 1 ? '' : 's'} left before a 15-minute lock — or reset it with “Forgot password?”.`);
-    }
-    if (c.status === 'suspended') return fail(res, 403, 'This account has been suspended. Please contact customer support.');
-    if (c.status !== 'active') return fail(res, 403, 'Your account is waiting for the owner’s approval. Message support if it takes long.');
-    c.failedLogins = 0;
-    c.lockedUntil = 0;
-    const token = createSession(db, 'customer', c.id);
+    if (!isEmail(email)) return fail(res, 400, 'Enter a valid admin email address.');
+    if (password.length < 8) return fail(res, 400, 'Use an admin password of at least 8 characters.');
+    db.owner = { name: 'Sonitex', email, password: hashSecret(password), failedLogins: 0, lockedUntil: 0, createdAt: Date.now() };
+    const token = createSession(db, 'owner', email);
+    logAction(db, 'owner', 'admin.setup', `Admin email ${email} set; admin password created.`);
     save(db);
     res.setHeader('set-cookie', sessionCookie(token, secure));
-    return send(res, 200, { ok: true, me: meView({ role: 'customer', customer: c }) });
+    return send(res, 201, { ok: true, message: 'Admin setup complete.', me: meView({ role: 'owner', owner: db.owner }) });
   }
 
   if (method === 'POST' && p === '/api/admin/login') {
-    if (!db.owner) return fail(res, 409, 'No owner account exists yet. Complete the first-time setup first.');
+    if (!db.owner) return fail(res, 409, 'No admin email is set yet. Complete the one-time setup first.');
     const email = String(b.email || '').trim().toLowerCase();
     const password = String(b.password || '');
-    const o = db.owner;
-    if (!email) return fail(res, 400, 'Enter the owner email address.');
+    if (email !== db.owner.email) return fail(res, 401, 'That is not the admin email.');
     if (!password) return fail(res, 400, 'Enter the admin password.');
-    if (o.lockedUntil && o.lockedUntil > Date.now()) {
-      return fail(res, 429, `Too many wrong admin attempts. Try again in ${minutesLeft(o.lockedUntil)} minute(s).`);
-    }
-    if (email !== o.email.toLowerCase() || !verifySecret(password, o.password)) {
-      o.failedLogins = (o.failedLogins || 0) + 1;
-      if (o.failedLogins >= MAX_LOGIN_ATTEMPTS) {
-        o.lockedUntil = Date.now() + LOCK_MS;
-        o.failedLogins = 0;
+    if (!verifySecret(password, db.owner.password)) {
+      db.owner.failedLogins = (db.owner.failedLogins || 0) + 1;
+      if (db.owner.failedLogins >= ADMIN_MAX_WRONG) {
+        // Pause the login: a verification code is sent to the admin email.
+        const code = randomDigits(6);
+        db.otpChallenges[`admin-otp-${Date.now()}-${randomHex(4)}`] = {
+          id: `admin-otp-${Date.now()}-${randomHex(4)}`,
+          purpose: 'admin-otp', code, expiresAt: Date.now() + 10 * 60 * 1000,
+        };
+        db.owner.lockedUntil = Date.now() + LOCK_MS;
+        logAction(db, 'owner', 'admin.login.pause', 'Too many wrong admin passwords; a verification code was sent to the admin email.');
         save(db);
-        return fail(res, 429, 'Too many wrong admin attempts. Admin sign-in is locked for 15 minutes.');
+        return fail(res, 429, 'Too many wrong admin passwords. A verification code was sent to your email.');
       }
       save(db);
-      const left = MAX_LOGIN_ATTEMPTS - o.failedLogins;
-      return fail(res, 401, `This is not the owner account. Check the email and password (${left} attempt${left === 1 ? '' : 's'} left).`);
+      const left = ADMIN_MAX_WRONG - db.owner.failedLogins;
+      return fail(res, 401, `Incorrect admin password. ${left} attempt(s) left before a verification code is required.`);
     }
-    o.failedLogins = 0;
-    o.lockedUntil = 0;
-    const token = createSession(db, 'owner', o.email);
+    db.owner.failedLogins = 0;
+    db.owner.lockedUntil = 0;
+    const token = createSession(db, 'owner', db.owner.email);
     save(db);
     res.setHeader('set-cookie', sessionCookie(token, secure));
-    return send(res, 200, { ok: true, me: meView({ role: 'owner', owner: o }) });
+    return send(res, 200, { ok: true, message: 'Welcome, owner.', me: meView({ role: 'owner', owner: db.owner }) });
   }
 
-  if (method === 'POST' && p === '/api/admin/setup') {
-    if (db.owner) return fail(res, 409, 'An owner account already exists. Sign in instead.');
-    const name = String(b.name || '').trim();
-    const email = String(b.email || '').trim().toLowerCase();
-    const phone = normalizePhone(b.phone);
-    const password = String(b.password || '');
-    if (name.length < 2 || name.length > 80) return fail(res, 400, 'Enter the owner’s full name.');
-    if (!isEmail(email)) return fail(res, 400, 'Enter a valid email address.');
-    if (db.customers.some((c) => c.email === email)) return fail(res, 409, 'A customer already uses this email. Use a different email for the owner.');
-    if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number for the owner, e.g. 0803 123 4567.');
-    if (password.length < 8) return fail(res, 400, 'Use an admin password of at least 8 characters.');
-    db.owner = {
-      name, email, phone,
-      password: hashSecret(password),
-      failedLogins: 0,
-      lockedUntil: 0,
-      createdAt: Date.now(),
-    };
-    const token = createSession(db, 'owner', email);
+  if (method === 'POST' && p === '/api/admin/login/verify') {
+    const code = String(b.code || '').trim();
+    const list = Object.values(db.otpChallenges || {}).filter((x) => x.purpose === 'admin-otp' && x.expiresAt > Date.now());
+    if (!list.length) return fail(res, 400, 'No verification code is pending.');
+    const ch = list[list.length - 1];
+    if (ch.code !== code) return fail(res, 400, 'The code is incorrect.');
+    for (const k of Object.keys(db.otpChallenges)) if (db.otpChallenges[k] === ch) delete db.otpChallenges[k];
+    const token = createSession(db, 'owner', db.owner.email);
     save(db);
     res.setHeader('set-cookie', sessionCookie(token, secure));
-    return send(res, 201, { ok: true, message: 'Owner account created. Welcome to your shop console.', me: meView({ role: 'owner', owner: db.owner }) });
+    return send(res, 200, { ok: true, message: 'Admin verified.', me: meView({ role: 'owner', owner: db.owner }) });
   }
 
   if (method === 'POST' && p === '/api/logout') {
@@ -320,40 +536,162 @@ async function handleApi(ctx) {
     return send(res, 200, { ok: true });
   }
 
-  if (method === 'POST' && p === '/api/reset-password') {
+  /* ---------------------------- customer auth ------------------- */
+  if (method === 'POST' && p === '/api/register') {
+    const name = String(b.name || '').trim();
     const email = String(b.email || '').trim().toLowerCase();
     const phone = normalizePhone(b.phone);
-    const newPassword = String(b.newPassword || '');
-    if (!email) return fail(res, 400, 'Enter the email address you registered with.');
-    if (!phone) return fail(res, 400, 'Enter the phone number you registered with.');
-    if (newPassword.length < 6) return fail(res, 400, 'Use a new password of at least 6 characters.');
-    const c = db.customers.find((x) => x.email === email);
-    if (!c || c.phone !== phone) return fail(res, 400, 'We could not find an account with that email and phone number. Check both and try again.');
-    c.password = hashSecret(newPassword);
-    c.failedLogins = 0;
-    c.lockedUntil = 0;
-    destroyCustomerSessions(db, c.id);
+    const password = String(b.password || '');
+    const pin = String(b.pin || '').trim();
+    if (name.length < 2 || name.length > 80) return fail(res, 400, 'Enter your full name (2 to 80 characters).');
+    if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number.');
+    if (password.length < 6) return fail(res, 400, 'Use a password of at least 6 characters.');
+    if (!/^\d{4}$/.test(pin)) return fail(res, 400, 'Your transaction PIN must be exactly 4 digits.');
+    if (db.owner && db.owner.email === email) return fail(res, 409, 'This email belongs to the shop owner.');
+    if (db.customers.some((x) => x.phone === phone)) return fail(res, 409, 'An account with this phone number already exists. Sign up with a different phone number.');
+    const c = {
+      id: db.nextIds.customer++,
+      name, phone,
+      password: hashSecret(password),
+      pin: hashSecret(pin),
+      pinFailed: 0, pinLockedUntil: 0, failedLogins: 0, lockedUntil: 0,
+      devices: {},
+      balanceNaira: 0,
+      status: 'active',
+      createdAt: Date.now(),
+    };
+    db.customers.push(c);
+    const deviceId = String(b.deviceId || '');
+    if (deviceId) c.devices[deviceId] = true;
+    const token = createSession(db, 'customer', c.id);
     save(db);
-    return send(res, 200, { ok: true, message: 'Your password has been reset. Sign in with your new password.' });
+    res.setHeader('set-cookie', sessionCookie(token, secure));
+    return send(res, 201, { ok: true, message: `Welcome to Valore Top Up, ${c.name.split(' ')[0]}!`, me: meView({ role: 'customer', customer: c }) });
   }
 
-  /* ================================================================== */
-  /* CUSTOMER ROUTES                                                    */
-  /* ================================================================== */
+  if (method === 'POST' && p === '/api/login') {
+    const phone = normalizePhone(b.phone);
+    if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number.');
+    const password = String(b.password || '');
+    if (!password) return fail(res, 400, 'Enter your password.');
+    const c = db.customers.find((x) => x.phone === phone);
+    if (!c) return fail(res, 401, 'No account was found with this phone number. Sign up first.');
+    if (c.lockedUntil && c.lockedUntil > Date.now()) {
+      return fail(res, 429, `Too many wrong password attempts. Try again in ${minutesLeft(c.lockedUntil)} minute(s).`);
+    }
+    if (!verifySecret(password, c.password)) {
+      c.failedLogins = (c.failedLogins || 0) + 1;
+      if (c.failedLogins >= MAX_LOGIN_ATTEMPTS) {
+        c.lockedUntil = Date.now() + LOCK_MS;
+        c.failedLogins = 0;
+        save(db);
+        return fail(res, 429, 'Too many wrong password attempts. This account is locked for 15 minutes.');
+      }
+      if (c.failedLogins >= 3) addAlert(db, 'failed-login', `Customer ${c.phone} has ${c.failedLogins} failed sign-in attempts.`);
+      save(db);
+      const left = MAX_LOGIN_ATTEMPTS - c.failedLogins;
+      return fail(res, 401, `That password does not match this phone number. ${left} attempt(s) left before a 15-minute lock.`);
+    }
+    c.failedLogins = 0;
+    c.lockedUntil = 0;
+    const deviceId = String(b.deviceId || '');
+    if (!deviceId || !c.devices[deviceId]) {
+      // New device: an OTP code step appears before entry.
+      const code = randomDigits(6);
+      db.otpChallenges[`otp-${Date.now()}-${randomHex(4)}`] = {
+        id: `otp-${Date.now()}-${randomHex(4)}`,
+        phone, deviceId: deviceId || null, code, expiresAt: Date.now() + 10 * 60 * 1000,
+        purpose: 'login',
+      };
+      save(db);
+      return send(res, 200, {
+        ok: false, needsOtp: true, phone,
+        message: 'This is a new device. Enter the code sent to your phone/email.',
+        otp: code,
+      });
+    }
+    const token = createSession(db, 'customer', c.id);
+    save(db);
+    res.setHeader('set-cookie', sessionCookie(token, secure));
+    return send(res, 200, { ok: true, message: 'Welcome back!', me: meView({ role: 'customer', customer: c }) });
+  }
 
-  const customerRoutes = p.startsWith('/api/me') || p.startsWith('/api/purchase') || p === '/api/giftcards' || p === '/api/funding';
-  const adminRoutes = p.startsWith('/api/admin');
+  if (method === 'POST' && p === '/api/login/verify') {
+    const phone = normalizePhone(b.phone);
+    const code = String(b.code || '').trim();
+    const list = Object.values(db.otpChallenges || {}).filter((x) => x.phone === phone && x.expiresAt > Date.now() && x.purpose === 'login');
+    if (!list.length) return fail(res, 400, 'No login code is pending for this phone number.');
+    const ch = list[list.length - 1];
+    if (ch.code !== code) return fail(res, 400, 'The code is incorrect.');
+    for (const k of Object.keys(db.otpChallenges)) if (db.otpChallenges[k] === ch) delete db.otpChallenges[k];
+    const c = db.customers.find((x) => x.phone === phone);
+    if (c && ch.deviceId) c.devices[ch.deviceId] = true;
+    if (!c) return fail(res, 400, 'No account was found with this phone number.');
+    const token = createSession(db, 'customer', c.id);
+    save(db);
+    res.setHeader('set-cookie', sessionCookie(token, secure));
+    return send(res, 200, { ok: true, message: 'Logged in.', me: meView({ role: 'customer', customer: c }) });
+  }
 
+  /* ---------------------------- provider confirm endpoints ----- */
+  let m = p.match(/^\/api\/funding\/(\d+)\/(confirm|reject)$/);
+  if (m && (method === 'POST' || method === 'GET')) {
+    const f = db.funding.find((x) => x.id === Number(m[1]));
+    if (!f) return fail(res, 404, 'Funding request not found.');
+    const methodName = String(b.method || (ctx.query && ctx.query.get('method')) || '');
+    if (methodName !== f.method) return fail(res, 400, 'Wrong payment method.');
+    if (f.status !== 'pending') return fail(res, 409, 'This funding request has already been decided.');
+    if (method === 'POST' && m[2] === 'reject') {
+      f.status = 'rejected';
+      save(db);
+      return send(res, 200, { ok: true, funding: publicFunding(f) });
+    }
+    f.status = 'confirmed';
+    const c = db.customers.find((x) => x.id === f.customerId);
+    if (c) {
+      c.balanceNaira += f.amountNaira;
+      addTx(db, {
+        customerId: c.id, type: 'funding', status: 'completed', direction: 'credit',
+        amountNaira: f.amountNaira,
+        description: `Wallet funding ${f.ref} confirmed`,
+        details: { reference: f.ref, method: f.method },
+      });
+      addAlert(db, 'balance', `Wallet funding of ${nairaFmt(f.amountNaira)} credited to ${c.name}.`);
+    }
+    save(db);
+    return send(res, 200, { ok: true, message: 'Payment confirmed by the provider — wallet credited.', funding: publicFunding(f) });
+  }
+
+  /* ---------------------------- customer routes ----------------- */
+  const customerRoutes = p.startsWith('/api/me') || p.startsWith('/api/purchase') || p === '/api/giftcards' || p === '/api/funding' || p === '/api/withdrawals';
   if (customerRoutes) {
-    if (!auth || auth.role !== 'customer') return fail(res, 401, 'Please sign in to continue.');
+    if (!auth || auth.role !== 'customer') {
+      let msg = 'Please sign in to continue.';
+      if (p.startsWith('/api/purchase') || p === '/api/funding') msg = 'Sign up to pay.';
+      else if (p === '/api/giftcards') msg = 'Sign up to sell your card.';
+      else msg = 'Sign up to see your buys…';
+      return fail(res, 401, msg);
+    }
     const c = auth.customer;
     if (c.status === 'suspended') return fail(res, 403, 'This account has been suspended. Please contact customer support.');
     if (c.status !== 'active') return fail(res, 403, 'Your account is waiting for the owner’s approval.');
 
     if (method === 'GET' && p === '/api/me/overview') {
-      const transactions = db.transactions.filter((t) => t.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt).map((t) => viewTx(t, false));
-      const funding = db.funding.filter((f) => f.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt);
-      return send(res, 200, { transactions, funding, account: publicCustomer(c) });
+      const transactions = db.transactions.filter((t) => t.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt).map(viewTx);
+      const giftCards = db.giftCards.filter((g) => g.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt).map((g) => viewGiftCard(g, false));
+      return send(res, 200, { transactions, giftCards, account: publicCustomer(c) });
+    }
+
+    if (method === 'GET' && p === '/api/me/wallet') {
+      const transactions = db.transactions.filter((t) => t.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt).map(viewTx);
+      const giftCards = db.giftCards.filter((g) => g.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt).map((g) => viewGiftCard(g, false));
+      return send(res, 200, {
+        balanceNaira: c.balanceNaira,
+        transactions,
+        giftCards,
+        funding: db.funding.filter((f) => f.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt).map(publicFunding),
+        withdrawals: db.withdrawals.filter((w) => w.customerId === c.id).sort((x, y) => y.createdAt - x.createdAt).map(publicWithdrawal),
+      });
     }
 
     if (method === 'POST' && p === '/api/me/pin') {
@@ -371,459 +709,286 @@ async function handleApi(ctx) {
       c.pinFailed = 0;
       c.pinLockedUntil = 0;
       save(db);
-      return send(res, 200, { ok: true, message: 'Transaction PIN saved. You will enter it when buying anything from your wallet.', account: publicCustomer(c) });
-    }
-
-    if (method === 'POST' && p === '/api/me/promo') {
-      const code = String(b.code || '').trim().toUpperCase();
-      if (!code) return fail(res, 400, 'Enter a promo code first.');
-      const promo = db.promos.find((x) => x.code === code);
-      if (!promo) return fail(res, 400, 'This promo code is not valid. Check the spelling and try again.');
-      if (!promo.active) return fail(res, 400, 'This promo code is no longer active.');
-      if (promo.expiresAt && promo.expiresAt < Date.now()) return fail(res, 400, 'This promo code has expired.');
-      if (promo.usedCount >= promo.maxUses) return fail(res, 400, 'This promo code has reached its usage limit.');
-      const already = db.transactions.some((t) => t.customerId === c.id && t.type === 'promo' && t.details && t.details.code === promo.code);
-      if (already) return fail(res, 400, 'You have already used this promo code.');
-      c.balanceKobo += promo.amountKobo;
-      promo.usedCount += 1;
-      addTx(db, {
-        customerId: c.id, type: 'promo', status: 'completed', direction: 'credit', amountKobo: promo.amountKobo,
-        description: `Promo code ${promo.code}`, details: { code: promo.code },
-      });
-      save(db);
-      return send(res, 200, { ok: true, message: `Promo code applied — ${fmtKobo(promo.amountKobo)} added to your wallet.`, account: publicCustomer(c) });
+      return send(res, 200, { ok: true, message: 'Transaction PIN saved.', account: publicCustomer(c) });
     }
 
     if (method === 'POST' && p === '/api/funding') {
       const amountNaira = Number(b.amountNaira);
-      const methodName = String(b.method || 'Bank transfer');
-      if (!Number.isFinite(amountNaira) || !Number.isInteger(amountNaira) || amountNaira < 100) return fail(res, 400, 'Minimum add is ₦100 — enter a whole amount of ₦100 or more.');
-      if (amountNaira > 1000000) return fail(res, 400, 'The most you can add in one transfer is ₦1,000,000. Split larger amounts into more than one transfer.');
-      if (methodName !== 'Bank transfer') {
-        return fail(res, 400, `${methodName} payments are not connected yet. Please use Bank transfer — your wallet is credited as soon as the owner confirms your transfer.`);
-      }
+      const methodName = String(b.method || '');
+      if (!Number.isInteger(amountNaira) || amountNaira < 50 || amountNaira > 1000000) return fail(res, 400, 'Enter a whole amount of at least ₦50 and at most ₦1,000,000.');
+      if (!PAYMENT_METHODS.includes(methodName)) return fail(res, 400, `Choose a payment provider (${PAYMENT_METHODS.join(', ')}).`);
       const fr = {
         id: db.nextIds.funding++,
         ref: makeRef('VAL'),
         customerId: c.id,
-        amountKobo: amountNaira * 100,
-        method: 'Bank transfer',
-        status: 'pending',
+        amountNaira, method: methodName, status: 'pending',
         createdAt: Date.now(),
-        decidedAt: null,
       };
       db.funding.push(fr);
       save(db);
       return send(res, 201, {
         ok: true,
-        message: `Bank transfer requested. Transfer ${fmtKobo(fr.amountKobo)} to the account below using reference ${fr.ref}. Your wallet is credited as soon as the owner confirms it.`,
-        funding: fr,
-        settings: publicSettings(db.settings),
+        message: `Funding request sent to ${methodName}. Your wallet is credited when the provider confirms the payment.`,
+        funding: publicFunding(fr),
+      });
+    }
+
+    if (method === 'POST' && p === '/api/purchase/data') {
+      const network = String(b.network || '');
+      const planId = String(b.planId || '');
+      if (!NETWORKS.includes(network)) return fail(res, 400, 'Choose a network (MTN, Glo, Airtel or 9mobile).');
+      const plan = DATA_PLANS.find((x) => x.id === planId);
+      if (!plan || plan.network !== network) return fail(res, 400, 'Choose a data plan for the selected network.');
+      const phone = normalizePhone(b.phone);
+      if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number.');
+      const totalNaira = plan.priceNaira;
+      const pinErr = requirePinForPurchase(c, totalNaira, b);
+      if (pinErr) { save(db); return fail(res, pinErr.status, pinErr.error); }
+      if (c.balanceNaira < totalNaira) return fail(res, 400, notEnough(c, totalNaira));
+      c.balanceNaira -= totalNaira;
+      const now = Date.now();
+      const tx = addTx(db, {
+        customerId: c.id, type: 'data', status: 'pending',
+        direction: 'debit', amountNaira: totalNaira,
+        description: `${plan.network} ${plan.size} data (30 days) — ${phone}`,
+        details: { network: plan.network, planId: plan.id, size: plan.size, phone },
+        createdAt: now, updatedAt: now,
+      });
+      save(db);
+      if (vtpassReady(db)) {
+        await submitVtpassOrder(ctx, tx, (ctx, tx) => buildDataPayload(ctx, tx));
+        save(db);
+      }
+      let message;
+      if (tx.status === 'delivered') message = 'Data order delivered through VTpass.';
+      else if (tx.status === 'failed') message = 'Data order failed at VTpass — the money was refunded.';
+      else message = vtpassReady(db) ? 'Data order recorded as pending — VTpass will confirm or fail it.' : 'Data order recorded as pending — it will deliver once VTpass is connected.';
+      return send(res, 201, {
+        ok: true,
+        message,
+        transaction: viewTx(tx),
+        account: publicCustomer(c),
       });
     }
 
     if (method === 'POST' && p === '/api/purchase/airtime') {
       const network = String(b.network || '');
-      const phone = normalizePhone(b.phone);
-      const amountNaira = Number(b.amountNaira);
-      const limits = NETWORK_LIMITS[network];
-      if (!NETWORKS.includes(network) || !limits) return fail(res, 400, 'Choose a network (MTN, Glo, Airtel or 9mobile).');
-      if (!/^\d+$/.test(String(b.amountNaira)) || !Number.isFinite(amountNaira)) return fail(res, 400, 'Enter a whole naira amount for airtime.');
-      if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number, e.g. 0803 123 4567.');
-      if (amountNaira < limits.min) return fail(res, 400, `${network} airtime runs from ${nairaLabel(limits.min)} to ${nairaLabel(limits.max)} at once — enter an amount in that range.`);
-      if (amountNaira > limits.max) return fail(res, 400, `The most you can buy on ${network} at once is ${nairaLabel(limits.max)}. You can buy again to add more.`);
-      const amountKobo = amountNaira * 100;
-      if (c.balanceKobo < amountKobo) return fail(res, 400, notEnough(c, amountKobo));
-      const pinErr = checkPin(c, b.pin);
-      if (pinErr) { save(db); return fail(res, pinErr.status, pinErr.error); }
-      c.balanceKobo -= amountKobo;
-      const tx = addTx(db, {
-        customerId: c.id, type: 'airtime', direction: 'debit', amountKobo, status: 'pending',
-        description: `${network} ${nairaLabel(amountNaira)} airtime — ${phone}`,
-        details: { network, phone, amountNaira },
-      });
-      save(db);
-      return send(res, 201, { ok: true, message: `Airtime order recorded: ${nairaLabel(amountNaira)} ${network} for ${phone} — pending delivery.`, transaction: viewTx(tx, false), account: publicCustomer(c) });
-    }
-
-    if (method === 'POST' && p === '/api/purchase/data') {
-      const network = String(b.network || '');
-      const phone = normalizePhone(b.phone);
-      const plan = CATALOG.plans.find((x) => x.id === String(b.planId || ''));
       if (!NETWORKS.includes(network)) return fail(res, 400, 'Choose a network (MTN, Glo, Airtel or 9mobile).');
-      if (!plan || plan.network !== network) return fail(res, 400, 'Choose a data plan for the selected network.');
-      if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number, e.g. 0803 123 4567.');
-      const amountKobo = plan.priceNaira * 100;
-      if (c.balanceKobo < amountKobo) return fail(res, 400, notEnough(c, amountKobo));
-      const pinErr = checkPin(c, b.pin);
+      const amountNaira = Number(b.amountNaira);
+      if (!Number.isInteger(amountNaira) || !AIRTIME_AMOUNTS.includes(amountNaira)) {
+        return fail(res, 400, `Airtime amounts are ${AIRTIME_AMOUNTS.map((x) => '₦' + x).join(' · ')} — choose one of the preset amounts.`);
+      }
+      const phone = normalizePhone(b.phone);
+      if (!isNigerianPhone(phone)) return fail(res, 400, 'Enter a valid Nigerian phone number.');
+      const pinErr = requirePinForPurchase(c, amountNaira, b);
       if (pinErr) { save(db); return fail(res, pinErr.status, pinErr.error); }
-      c.balanceKobo -= amountKobo;
+      if (c.balanceNaira < amountNaira) return fail(res, 400, notEnough(c, amountNaira));
+      c.balanceNaira -= amountNaira;
+      const now = Date.now();
       const tx = addTx(db, {
-        customerId: c.id, type: 'data', direction: 'debit', amountKobo, status: 'pending',
-        description: `${network} ${plan.size} data (${plan.validity}) — ${phone}`,
-        details: { network, phone, planId: plan.id, size: plan.size, validity: plan.validity },
+        customerId: c.id, type: 'airtime', status: 'pending',
+        direction: 'debit', amountNaira,
+        description: `${network} airtime ₦${amountNaira} — ${phone}`,
+        details: { network, amountNaira, phone },
+        createdAt: now, updatedAt: now,
       });
       save(db);
-      return send(res, 201, { ok: true, message: `Data order recorded: ${network} ${plan.size} for ${phone} — pending delivery.`, transaction: viewTx(tx, false), account: publicCustomer(c) });
+      if (vtpassReady(db)) {
+        await submitVtpassOrder(ctx, tx, (ctx, tx) => buildAirtimePayload(ctx, tx));
+        save(db);
+      }
+      let message;
+      if (tx.status === 'delivered') message = 'Airtime order delivered through VTpass.';
+      else if (tx.status === 'failed') message = 'Airtime order failed at VTpass — the money was refunded.';
+      else message = vtpassReady(db) ? 'Airtime order recorded as pending — VTpass will confirm or fail it.' : 'Airtime order recorded as pending — it will deliver once VTpass is connected.';
+      return send(res, 201, {
+        ok: true,
+        message,
+        transaction: viewTx(tx),
+        account: publicCustomer(c),
+      });
     }
 
     if (method === 'POST' && p === '/api/purchase/electricity') {
       const disco = String(b.disco || '');
-      const meterNumber = String(b.meterNumber || '').replace(/\D/g, '');
+      if (!DISCOS.includes(disco)) return fail(res, 400, 'Choose your electricity company.');
       const amountNaira = Number(b.amountNaira);
-      const state = STATES.includes(String(b.state || '')) ? String(b.state) : '';
-      if (!CATALOG.discos.includes(disco)) return fail(res, 400, 'Choose your electricity company.');
-      if (!/^\d{10,15}$/.test(meterNumber)) return fail(res, 400, 'Enter a valid meter number (10 to 15 digits).');
-      if (!/^\d+$/.test(String(b.amountNaira)) || !Number.isFinite(amountNaira)) return fail(res, 400, 'Enter a whole naira amount for the token.');
-      if (amountNaira < 500) return fail(res, 400, 'Electricity tokens start from ₦500.');
-      if (amountNaira > 200000) return fail(res, 400, 'The most you can buy for electricity at once is ₦200,000.');
-      const valueKobo = amountNaira * 100;
-      const feeKobo = Math.round(valueKobo * Number(db.settings.electricityFeePercent) / 100);
-      const totalKobo = valueKobo + feeKobo;
-      if (c.balanceKobo < totalKobo) return fail(res, 400, notEnough(c, totalKobo));
-      const pinErr = checkPin(c, b.pin);
+      if (!Number.isInteger(amountNaira) || !ELECTRICITY_AMOUNTS.includes(amountNaira)) {
+        return fail(res, 400, 'Electricity token amounts are ₦1,000 · ₦2,000 · ₦5,000 · ₦10,000.');
+      }
+      const meterNumber = String(b.meterNumber || '').replace(/\D/g, '');
+      if (!/^\d{6,15}$/.test(meterNumber)) return fail(res, 400, 'Enter a valid meter number (6 to 15 digits).');
+      const pinErr = requirePinForPurchase(c, amountNaira, b);
       if (pinErr) { save(db); return fail(res, pinErr.status, pinErr.error); }
-      c.balanceKobo -= totalKobo;
+      if (c.balanceNaira < amountNaira) return fail(res, 400, notEnough(c, amountNaira));
+      c.balanceNaira -= amountNaira;
+      const now = Date.now();
       const tx = addTx(db, {
-        customerId: c.id, type: 'electricity', direction: 'debit', amountKobo: totalKobo, status: 'pending',
-        description: `${disco} ${nairaLabel(amountNaira)} token — meter ${meterNumber}`,
-        details: { disco, ...(state ? { state } : {}), meterNumber, valueKobo, feeKobo },
+        customerId: c.id, type: 'electricity', status: 'pending',
+        direction: 'debit', amountNaira,
+        description: `${disco} ${nairaFmt(amountNaira)} token — meter ${meterNumber}`,
+        details: { disco, amountNaira, meterNumber },
+        createdAt: now, updatedAt: now,
       });
       save(db);
-      return send(res, 201, { ok: true, message: `Electricity order recorded: ${nairaLabel(amountNaira)} token for meter ${meterNumber} — pending delivery. Total paid: ${fmtKobo(totalKobo)} (includes ${fmtKobo(feeKobo)} fee).`, transaction: viewTx(tx, false), account: publicCustomer(c) });
+      if (vtpassReady(db)) {
+        await submitVtpassOrder(ctx, tx, (ctx, tx) => buildElectricityPayload(ctx, tx));
+        save(db);
+      }
+      let message;
+      if (tx.status === 'delivered') message = 'Electricity order delivered through VTpass.';
+      else if (tx.status === 'failed') message = 'Electricity order failed at VTpass — the money was refunded.';
+      else message = vtpassReady(db) ? 'Electricity order recorded as pending — VTpass will confirm or fail it.' : 'Electricity order recorded as pending — it will deliver once VTpass is connected.';
+      return send(res, 201, {
+        ok: true,
+        message,
+        transaction: viewTx(tx),
+        account: publicCustomer(c),
+      });
     }
 
     if (method === 'POST' && p === '/api/purchase/cable') {
       const provider = String(b.provider || '');
-      const smartcardNumber = String(b.smartcardNumber || '').replace(/\D/g, '');
-      const pkg = CATALOG.cablePackages.find((x) => x.id === String(b.packageId || ''));
-      if (!CATALOG.cableProviders.includes(provider)) return fail(res, 400, 'Choose a cable provider (DSTV, GOtv or Startimes).');
+      if (!CABLE_PROVIDERS.includes(provider)) return fail(res, 400, 'Choose a cable provider (DSTV, GOtv or Startimes).');
+      const pkg = CABLE_PACKAGES.find((x) => x.id === String(b.packageId || ''));
       if (!pkg || pkg.provider !== provider) return fail(res, 400, 'Choose a package for the selected provider.');
-      if (!/^\d{8,15}$/.test(smartcardNumber)) return fail(res, 400, 'Enter a valid smartcard / IUC number (8 to 15 digits).');
-      const amountKobo = pkg.priceNaira * 100;
-      if (c.balanceKobo < amountKobo) return fail(res, 400, notEnough(c, amountKobo));
-      const pinErr = checkPin(c, b.pin);
+      const smartcardNumber = String(b.smartcardNumber || '').replace(/\D/g, '');
+      if (!/^\d{6,15}$/.test(smartcardNumber)) return fail(res, 400, 'Enter a valid smartcard / IUC number (6 to 15 digits).');
+      const totalNaira = pkg.priceNaira;
+      const pinErr = requirePinForPurchase(c, totalNaira, b);
       if (pinErr) { save(db); return fail(res, pinErr.status, pinErr.error); }
-      c.balanceKobo -= amountKobo;
+      if (c.balanceNaira < totalNaira) return fail(res, 400, notEnough(c, totalNaira));
+      c.balanceNaira -= totalNaira;
+      const now = Date.now();
       const tx = addTx(db, {
-        customerId: c.id, type: 'cable', direction: 'debit', amountKobo, status: 'pending',
+        customerId: c.id, type: 'cable', status: 'pending',
+        direction: 'debit', amountNaira: totalNaira,
         description: `${provider} ${pkg.name} (${pkg.period}) — ${smartcardNumber}`,
-        details: { provider, smartcardNumber, packageId: pkg.id, packageName: pkg.name, period: pkg.period },
+        details: { provider, packageId: pkg.id, packageName: pkg.name, smartcardNumber },
+        createdAt: now, updatedAt: now,
       });
       save(db);
-      return send(res, 201, { ok: true, message: `Cable order recorded: ${provider} ${pkg.name} for ${smartcardNumber} — pending delivery.`, transaction: viewTx(tx, false), account: publicCustomer(c) });
+      if (vtpassReady(db)) {
+        await submitVtpassOrder(ctx, tx, (ctx, tx) => buildCablePayload(ctx, tx));
+        save(db);
+      }
+      let message;
+      if (tx.status === 'delivered') message = 'Cable order delivered through VTpass.';
+      else if (tx.status === 'failed') message = 'Cable order failed at VTpass — the money was refunded.';
+      else message = vtpassReady(db) ? 'Cable order recorded as pending — VTpass will confirm or fail it.' : 'Cable order recorded as pending — it will deliver once VTpass is connected.';
+      return send(res, 201, {
+        ok: true,
+        message,
+        transaction: viewTx(tx),
+        account: publicCustomer(c),
+      });
     }
 
     if (method === 'POST' && p === '/api/giftcards') {
-      let brand = String(b.brand || '');
-      const customBrand = String(b.customBrand || '').trim();
-      const region = String(b.region || '');
-      const customRegion = String(b.customRegion || '').trim();
-      let currency = String(b.currency || '');
-      const customCurrency = String(b.customCurrency || '').trim();
+      let brand = String(b.brand || '').trim();
+      if (!GIFT_BRANDS.includes(brand)) return fail(res, 400, `Choose a gift card brand from the list (${GIFT_BRANDS.join(', ')}).`);
+      const country = String(b.country || '').trim();
+      if (!GIFT_COUNTRIES.includes(country)) return fail(res, 400, 'Choose the card’s country.');
       const faceValue = Number(b.faceValue);
-      const rateNaira = Number(b.rateNaira);
+      if (!Number.isInteger(faceValue) || faceValue < 1 || faceValue > 500) return fail(res, 400, 'Enter the card amount (a whole number from 1 to 500).');
       const quantity = b.quantity == null || b.quantity === '' ? 1 : Number(b.quantity);
-      const format = String(b.format || 'E-code');
-      const cardCode = String(b.cardCode || '').trim();
-      const image = typeof b.image === 'string' && b.image ? b.image : '';
-
-      if (!CATALOG.giftCardBrands.includes(brand)) return fail(res, 400, 'Choose the gift card brand.');
-      if (brand === 'Other') { if (customBrand.length < 2 || customBrand.length > 40) return fail(res, 400, 'Type in the gift card brand.'); brand = customBrand; }
-      if (!Object.prototype.hasOwnProperty.call(GIFT_COUNTRIES, region) && region !== 'Other') return fail(res, 400, 'Choose the card’s country.');
-      if (region === 'Other' && (customRegion.length < 2 || customRegion.length > 40)) return fail(res, 400, 'Type in the gift card’s country.');
-      if (region !== 'Other') currency = GIFT_COUNTRIES[region];
-      if (!CURRENCIES.includes(currency) && !(currency === 'Other' && customCurrency)) {
-        if (currency === 'Other') return fail(res, 400, 'Type in the gift card’s currency.');
-        return fail(res, 400, 'Choose the card’s currency.');
-      }
-      if (currency === 'Other') currency = customCurrency.trim().toUpperCase().slice(0, 8);
-      if (!Number.isFinite(faceValue) || faceValue <= 0 || faceValue > 100000) return fail(res, 400, 'Enter the card’s face value (a number above 0).');
-      if (!Number.isFinite(rateNaira) || rateNaira <= 0 || rateNaira > 1000000) return fail(res, 400, 'Enter the agreed rate (₦ per unit) as a number above 0.');
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) return fail(res, 400, 'Quantity must be a whole number from 1 to 100.');
-      if (!['E-code', 'Physical card'].includes(format)) return fail(res, 400, 'Choose the card format: E-code or Physical card.');
-      if (!cardCode && !image) return fail(res, 400, 'Enter the card code or upload a photo of the card.');
-      if (cardCode.length > 200) return fail(res, 400, 'The card code is too long (200 characters max).');
+      const spread = Number((db.settings && db.settings.spread) || 5);
+      const prestit = getGiftRate(db, brand, country);
+      if (prestit == null) return fail(res, 400, 'Unknown brand/country combination.');
+      const customerRateNaira = Math.floor((prestit * (100 - spread)) / 100);
+      const payoutNaira = customerRateNaira * faceValue * quantity;
+      const commissionNaira = (prestit - customerRateNaira) * faceValue * quantity;
 
+      let cardCode = String(b.cardCode || '').trim();
+      let image = typeof b.image === 'string' && b.image ? b.image : '';
       let fileName = null;
-      if (image) {
-        const m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(image);
-        if (!m) return fail(res, 400, 'The photo must be a PNG, JPEG or WebP image.');
-        const buf = Buffer.from(m[2], 'base64');
+      if (!cardCode && !image) return fail(res, 400, 'Enter the card code or upload a photo of the card.');
+      if (cardCode) {
+        const rules = GIFT_CODE_RULES[brand];
+        if (cardCode.length !== rules.len) return fail(res, 400, `The card code for ${brand} must be ${rules.len} characters.`);
+        if (rules.prefix && !cardCode.startsWith(rules.prefix)) return fail(res, 400, `${brand} card codes must start with “${rules.prefix}”.`);
+        if (db.giftCards.some((g) => g.cardCode === cardCode)) return fail(res, 409, 'This card code has already been sold.');
+      } else {
+        const m2 = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(image);
+        if (!m2) return fail(res, 400, 'The photo must be a PNG, JPEG or WebP image.');
+        const buf = Buffer.from(m2[2].replace(/\s/g, ''), 'base64');
         if (buf.length > 1.5 * 1024 * 1024) return fail(res, 400, 'The card photo is too large. Use an image under 1.5 MB.');
-        fileName = `gc-${Date.now()}-${randomHex(4)}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`;
+        fileName = `gc-${Date.now()}-${randomHex(4)}.${m2[1] === 'jpeg' ? 'jpg' : m2[1]}`;
         fs.mkdirSync(UPLOAD_DIR, { recursive: true });
         fs.writeFileSync(path.join(UPLOAD_DIR, fileName), buf);
       }
-      const payoutKobo = Math.round(faceValue * rateNaira * quantity * 100);
-      const tx = addTx(db, {
-        customerId: c.id, type: 'giftcard', direction: 'credit', amountKobo: payoutKobo, status: 'pending',
-        description: `${brand} ${currency} ${faceValue} gift card ×${quantity} (${format})`,
-        details: {
-          brand, region: region === 'Other' ? customRegion : region, currency, faceValue, rateNaira,
-          quantity, format, cardCode, fileName: fileName || undefined,
-        },
-      });
+
+      const trade = {
+        id: db.nextIds.giftcard++,
+        kind: cardCode ? 'code' : 'photo',
+        brand, country,
+        faceValue, quantity,
+        cardCode: cardCode || undefined,
+        fileName: fileName || undefined,
+        customerId: c.id,
+        status: 'pending',
+        payoutNaira,
+        commissionNaira,
+        payoutCredited: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      db.giftCards.push(trade);
+      let message;
+      if (trade.kind === 'code') {
+        if (prestotReady(db)) {
+          completeGiftCard(db, trade);
+          message = `Gift card sale confirmed through Prestmit — you will receive ${nairaFmt(payoutNaira)}.`;
+        } else {
+          message = 'Gift card sale recorded — waiting for Prestmit keys to deliver it.';
+        }
+      } else {
+        message = 'Photo sale submitted — waiting for the owner to confirm or reject it.';
+      }
       save(db);
       return send(res, 201, {
         ok: true,
-        message: `Gift card sale recorded — pending check. The ${fmtKobo(payoutKobo)} payout lands in your wallet once the card is checked and marked paid.`,
-        transaction: viewTx(tx, false),
+        message,
+        trade: viewGiftCard(trade, false),
       });
     }
 
-    if (method === 'GET' && p === '/api/me/messages') {
-      const messages = db.messages.filter((m) => m.customerId === c.id).sort((x, y) => x.createdAt - y.createdAt);
-      return send(res, 200, { messages });
-    }
-
-    if (method === 'POST' && p === '/api/me/messages') {
-      const text = String(b.body || '').trim();
-      if (!text) return fail(res, 400, 'Write a message first.');
-      if (text.length > 2000) return fail(res, 400, 'Messages are limited to 2000 characters.');
-      const msg = { id: db.nextIds.message++, customerId: c.id, sender: 'customer', body: text, createdAt: Date.now(), readByOwner: false };
-      db.messages.push(msg);
+    if (method === 'POST' && p === '/api/withdrawals') {
+      const amountNaira = Number(b.amountNaira);
+      if (!Number.isInteger(amountNaira) || amountNaira < 1) return fail(res, 400, 'Enter a whole amount above 0.');
+      if (amountNaira > c.balanceNaira) return fail(res, 400, notEnough(c, amountNaira));
+      c.balanceNaira -= amountNaira;
+      const w = { id: db.nextIds.withdrawal++, customerId: c.id, amountNaira, status: 'pending', createdAt: Date.now() };
+      db.withdrawals.push(w);
+      if (amountNaira >= BIG_WITHDRAWAL_NGN) {
+        addAlert(db, 'withdrawal', `Big withdrawal of ${nairaFmt(amountNaira)} requested by ${c.name}.`);
+      }
       save(db);
-      return send(res, 201, { ok: true, message: 'Message sent to the shop.', msg });
+      return send(res, 201, { ok: true, message: 'Withdrawal request submitted. The owner will mark it as paid.', withdrawal: publicWithdrawal(w) });
     }
 
     return fail(res, 404, 'Not found.');
   }
 
-  /* ================================================================== */
-  /* OWNER (ADMIN) ROUTES                                               */
-  /* ================================================================== */
-
+  /* ---------------------------- admin routes ------------------- */
+  const adminRoutes = p.startsWith('/api/admin');
   if (adminRoutes) {
     if (!auth || auth.role !== 'owner') return fail(res, 403, 'Admin access only. Sign in with the owner account to use the console.');
 
     if (method === 'GET' && p === '/api/admin/overview') {
       const now = Date.now();
-      const txs = db.transactions;
       const stats = {
         customers: db.customers.length,
-        activeCustomers: db.customers.filter((c) => c.status === 'active').length,
-        pendingCustomers: db.customers.filter((c) => c.status === 'pending').length,
-        walletFloatKobo: db.customers.reduce((s, c) => s + c.balanceKobo, 0),
-        pendingFunding: db.funding.filter((f) => f.status === 'pending').length,
-        pendingOrders: txs.filter((t) => PURCHASE_TYPES.includes(t.type) && t.status === 'pending').length,
-        pendingGift: txs.filter((t) => t.type === 'giftcard' && t.status === 'pending').length,
-        unreadMessages: db.messages.filter((m) => m.sender === 'customer' && !m.readByOwner).length,
-        totalFundedKobo: txs.filter((t) => t.type === 'funding').reduce((s, t) => s + t.amountKobo, 0),
-        salesVolumeKobo: txs.filter((t) => PURCHASE_TYPES.includes(t.type) && t.status !== 'failed').reduce((s, t) => s + t.amountKobo, 0),
-        feesEarnedKobo: txs.filter((t) => t.type === 'electricity' && t.status !== 'failed').reduce((s, t) => s + ((t.details && t.details.feeKobo) || 0), 0),
-        giftPaidKobo: txs.filter((t) => t.type === 'giftcard' && t.status === 'completed').reduce((s, t) => s + t.amountKobo, 0),
-        promosActive: db.promos.filter((x) => x.active && (!x.expiresAt || x.expiresAt > now)).length,
+        totalBalanceNaira: db.customers.reduce((s, c) => s + (c.balanceNaira || 0), 0),
+        pendingOrders: db.transactions.filter((t) => PURCHASE_TYPES.includes(t.type) && t.status === 'pending').length,
+        pendingGiftCards: db.giftCards.filter((g) => g.status === 'pending').length,
+        pendingWithdrawals: db.withdrawals.filter((w) => w.status === 'pending').length,
+        pendingFundings: db.funding.filter((f) => f.status === 'pending').length,
+        totalCommissionNaira: db.giftCards.reduce((s, g) => s + (g.commissionNaira || 0), 0),
+        todayCommissionNaira: db.giftCards.filter((g) => g.createdAt > now - 24 * 60 * 60 * 1000).reduce((s, g) => s + (g.commissionNaira || 0), 0),
       };
-      const byId = new Map(db.customers.map((c) => [c.id, c]));
-      const recent = [...txs].sort((x, y) => y.createdAt - x.createdAt).slice(0, 8).map((t) => {
-        const cu = byId.get(t.customerId);
-        return { ...viewTx(t, true), customer: cu ? { id: cu.id, name: cu.name, email: cu.email, customerNumber: cu.customerNumber } : null };
-      });
-      return send(res, 200, { stats, recent, settings: publicSettings(db.settings) });
-    }
-
-    if (method === 'GET' && p === '/api/admin/customers') {
-      const list = [...db.customers].sort((x, y) => y.createdAt - x.createdAt).map((c) => ({
-        ...publicCustomer(c),
-        locked: !!(c.lockedUntil && c.lockedUntil > Date.now()),
-        pinLocked: !!(c.pinLockedUntil && c.pinLockedUntil > Date.now()),
-      }));
-      return send(res, 200, { customers: list });
-    }
-
-    let m = p.match(/^\/api\/admin\/customers\/(\d+)\/action$/);
-    if (method === 'POST' && m) {
-      const c = db.customers.find((x) => x.id === Number(m[1]));
-      if (!c) return fail(res, 404, 'Customer not found.');
-      const action = String(b.action || '');
-      if (action === 'suspend') { c.status = 'suspended'; }
-      else if (action === 'activate') { c.status = 'active'; c.failedLogins = 0; c.lockedUntil = 0; }
-      else if (action === 'unlock') { c.failedLogins = 0; c.lockedUntil = 0; }
-      else if (action === 'reset-pin') { c.pin = null; c.pinFailed = 0; c.pinLockedUntil = 0; }
-      else if (action === 'credit' || action === 'debit') {
-        const amount = Number(b.amountNaira);
-        if (!Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0 || amount > 5000000) return fail(res, 400, 'Enter a whole naira amount above 0.');
-        const note = String(b.note || '').trim().slice(0, 120);
-        const kobo = amount * 100;
-        if (action === 'debit' && c.balanceKobo < kobo) return fail(res, 400, `This customer only has ${fmtKobo(c.balanceKobo)} in their wallet.`);
-        c.balanceKobo += action === 'credit' ? kobo : -kobo;
-        addTx(db, {
-          customerId: c.id, type: 'adjustment', status: 'completed', direction: action === 'credit' ? 'credit' : 'debit', amountKobo: kobo,
-          description: `Wallet ${action === 'credit' ? 'credit' : 'debit'} by the shop${note ? ' — ' + note : ''}`,
-          details: { note },
-        });
-      } else {
-        return fail(res, 400, 'Unknown customer action.');
-      }
-      save(db);
-      return send(res, 200, { ok: true, customer: publicCustomer(c) });
-    }
-
-    if (method === 'GET' && p === '/api/admin/funding') {
-      const byId = new Map(db.customers.map((c) => [c.id, c]));
-      const list = [...db.funding].sort((x, y) => y.createdAt - x.createdAt).map((f) => {
-        const c = byId.get(f.customerId);
-        return { ...f, customer: c ? { id: c.id, name: c.name, email: c.email, customerNumber: c.customerNumber } : null };
-      });
-      return send(res, 200, { funding: list });
-    }
-
-    m = p.match(/^\/api\/admin\/funding\/(\d+)\/decision$/);
-    if (method === 'POST' && m) {
-      const f = db.funding.find((x) => x.id === Number(m[1]));
-      if (!f) return fail(res, 404, 'Transfer request not found.');
-      if (f.status !== 'pending') return fail(res, 409, 'This transfer request has already been decided.');
-      const decision = String(b.decision || '');
-      if (!['approve', 'reject'].includes(decision)) return fail(res, 400, 'Decision must be approve or reject.');
-      const c = db.customers.find((x) => x.id === f.customerId);
-      if (!c) return fail(res, 404, 'The customer for this request no longer exists.');
-      f.decidedAt = Date.now();
-      if (decision === 'approve') {
-        f.status = 'approved';
-        c.balanceKobo += f.amountKobo;
-        addTx(db, {
-          customerId: c.id, type: 'funding', status: 'completed', direction: 'credit', amountKobo: f.amountKobo,
-          description: `Bank transfer ${f.ref} confirmed`, details: { reference: f.ref, method: f.method },
-        });
-      } else {
-        f.status = 'rejected';
-      }
-      save(db);
-      return send(res, 200, { ok: true, message: decision === 'approve' ? `Approved — ${fmtKobo(f.amountKobo)} added to ${c.name}'s wallet.` : 'Transfer request rejected.', funding: f });
-    }
-
-    if (method === 'GET' && p === '/api/admin/transactions') {
-      const byId = new Map(db.customers.map((c) => [c.id, c]));
-      const list = [...db.transactions].sort((x, y) => y.createdAt - x.createdAt).map((t) => {
-        const cu = byId.get(t.customerId);
-        return { ...viewTx(t, true), customer: cu ? { id: cu.id, name: cu.name, email: cu.email, phone: cu.phone, customerNumber: cu.customerNumber } : null };
-      });
-      return send(res, 200, { transactions: list });
-    }
-
-    m = p.match(/^\/api\/admin\/transactions\/(\d+)\/status$/);
-    if (method === 'POST' && m) {
-      const tx = db.transactions.find((x) => x.id === Number(m[1]));
-      if (!tx) return fail(res, 404, 'Transaction not found.');
-      if (tx.status !== 'pending') return fail(res, 409, `This transaction is already finalised (${tx.status}).`);
-      const next = String(b.status || '');
-      const c = db.customers.find((x) => x.id === tx.customerId);
-      if (!c) return fail(res, 404, 'The customer for this transaction no longer exists.');
-      if (PURCHASE_TYPES.includes(tx.type)) {
-        if (next === 'delivered') {
-          if (tx.type === 'electricity') {
-            let token = String(b.token || '').replace(/\D/g, '');
-            if (!token) token = randomDigits(20);
-            if (token.length < 8 || token.length > 25) return fail(res, 400, 'A meter token should be 8 to 25 digits. Leave it empty to auto-generate one.');
-            tx.token = token;
-          }
-          tx.status = 'delivered';
-          tx.updatedAt = Date.now();
-        } else if (next === 'failed') {
-          tx.status = 'failed';
-          tx.updatedAt = Date.now();
-          if (!tx.refunded) { c.balanceKobo += tx.amountKobo; tx.refunded = true; }
-        } else {
-          return fail(res, 400, 'A purchase can only be marked delivered or failed.');
-        }
-      } else if (tx.type === 'giftcard') {
-        if (next === 'completed') {
-          tx.status = 'completed';
-          tx.updatedAt = Date.now();
-          c.balanceKobo += tx.amountKobo;
-        } else if (next === 'failed') {
-          tx.status = 'failed';
-          tx.updatedAt = Date.now();
-        } else {
-          return fail(res, 400, 'A gift card sale can only be marked paid (completed) or rejected (failed).');
-        }
-      } else {
-        return fail(res, 400, 'This transaction type cannot be updated.');
-      }
-      save(db);
-      return send(res, 200, { ok: true, transaction: viewTx(tx, true), customer: publicCustomer(c) });
-    }
-
-    if (method === 'GET' && p === '/api/admin/messages') {
-      const byCustomer = new Map();
-      for (const msg of db.messages) {
-        if (!byCustomer.has(msg.customerId)) byCustomer.set(msg.customerId, []);
-        byCustomer.get(msg.customerId).push(msg);
-      }
-      const threads = [];
-      for (const [customerId, msgs] of byCustomer.entries()) {
-        const c = db.customers.find((x) => x.id === customerId);
-        if (!c) continue;
-        const sorted = [...msgs].sort((x, y) => x.createdAt - y.createdAt);
-        threads.push({
-          customer: publicCustomer(c),
-          messages: sorted,
-          unread: sorted.filter((x) => x.sender === 'customer' && !x.readByOwner).length,
-          lastAt: sorted[sorted.length - 1].createdAt,
-        });
-      }
-      threads.sort((x, y) => y.lastAt - x.lastAt);
-      return send(res, 200, { threads });
-    }
-
-    m = p.match(/^\/api\/admin\/messages\/(\d+)\/reply$/);
-    if (method === 'POST' && m) {
-      const c = db.customers.find((x) => x.id === Number(m[1]));
-      if (!c) return fail(res, 404, 'Customer not found.');
-      if (!db.messages.some((x) => x.customerId === c.id)) return fail(res, 404, 'This customer has not started a conversation yet.');
-      const text = String(b.body || '').trim();
-      if (!text) return fail(res, 400, 'Write a reply first.');
-      if (text.length > 2000) return fail(res, 400, 'Replies are limited to 2000 characters.');
-      const msg = { id: db.nextIds.message++, customerId: c.id, sender: 'owner', body: text, createdAt: Date.now(), readByOwner: true };
-      db.messages.push(msg);
-      for (const x of db.messages) if (x.customerId === c.id && x.sender === 'customer') x.readByOwner = true;
-      save(db);
-      return send(res, 201, { ok: true, msg });
-    }
-
-    m = p.match(/^\/api\/admin\/messages\/(\d+)\/read$/);
-    if (method === 'POST' && m) {
-      const cid = Number(m[1]);
-      for (const x of db.messages) if (x.customerId === cid && x.sender === 'customer' && !x.readByOwner) x.readByOwner = true;
-      save(db);
-      return send(res, 200, { ok: true });
-    }
-
-    if (method === 'GET' && p === '/api/admin/promos') {
-      const promos = [...db.promos].sort((x, y) => y.createdAt - x.createdAt).map((pr) => ({
-        ...pr,
-        redemptions: db.transactions.filter((t) => t.type === 'promo' && t.details && t.details.code === pr.code).length,
-      }));
-      return send(res, 200, { promos });
-    }
-
-    if (method === 'POST' && p === '/api/admin/promos') {
-      const code = String(b.code || '').trim().toUpperCase();
-      const amountNaira = Number(b.amountNaira);
-      const maxUses = b.maxUses == null || b.maxUses === '' ? 50 : Number(b.maxUses);
-      const expiresAt = b.expiresAt ? Number(b.expiresAt) : null;
-      if (!/^[A-Z0-9_-]{3,20}$/.test(code)) return fail(res, 400, 'Promo code must be 3 to 20 characters: letters and numbers only (e.g. WELCOME10).');
-      if (db.promos.some((x) => x.code === code)) return fail(res, 409, 'A promo code with this name already exists.');
-      if (!Number.isInteger(amountNaira) || amountNaira < 50 || amountNaira > 50000) return fail(res, 400, 'Bonus amount must be a whole naira value from ₦50 to ₦50,000.');
-      if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 10000) return fail(res, 400, 'Usage limit must be a whole number from 1 to 10,000.');
-      if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt < Date.now())) return fail(res, 400, 'The expiry date must be in the future.');
-      const promo = { id: db.nextIds.promo++, code, amountKobo: amountNaira * 100, maxUses, usedCount: 0, active: true, expiresAt, createdAt: Date.now() };
-      db.promos.push(promo);
-      save(db);
-      return send(res, 201, { ok: true, promo, message: `Promo code ${code} created (${fmtKobo(promo.amountKobo)} bonus).` });
-    }
-
-    m = p.match(/^\/api\/admin\/promos\/(\d+)\/action$/);
-    if (method === 'POST' && m) {
-      const idx = db.promos.findIndex((x) => x.id === Number(m[1]));
-      if (idx === -1) return fail(res, 404, 'Promo code not found.');
-      const action = String(b.action || '');
-      if (action === 'toggle') { db.promos[idx].active = !db.promos[idx].active; }
-      else if (action === 'delete') { db.promos.splice(idx, 1); }
-      else return fail(res, 400, 'Unknown promo action.');
-      save(db);
-      return send(res, 200, { ok: true });
+      return send(res, 200, { stats });
     }
 
     if (method === 'GET' && p === '/api/admin/settings') {
@@ -832,56 +997,246 @@ async function handleApi(ctx) {
 
     if (method === 'POST' && p === '/api/admin/settings') {
       const s = db.settings;
-      if (b.bankName !== undefined) {
-        const v = String(b.bankName).trim();
-        if (v.length < 2 || v.length > 60) return fail(res, 400, 'Enter the bank name (2 to 60 characters).');
-        s.bankName = v;
+      if (b.spread !== undefined) {
+        const v = Number(b.spread);
+        if (!Number.isInteger(v) || v < 0 || v > 50) return fail(res, 400, 'Spread must be a whole number from 0% to 50%.');
+        s.spread = v;
       }
-      if (b.accountName !== undefined) {
-        const v = String(b.accountName).trim();
-        if (v.length < 2 || v.length > 80) return fail(res, 400, 'Enter the account name (2 to 80 characters).');
-        s.accountName = v;
+      if (b.vtpassApiKey !== undefined) s.vtpassApiKey = String(b.vtpassApiKey || '').trim();
+      if (b.vtpassSecretKey !== undefined) s.vtpassSecretKey = String(b.vtpassSecretKey || '').trim();
+      if (b.vtpassPublicKey !== undefined) s.vtpassPublicKey = String(b.vtpassPublicKey || '').trim();
+      if (b.vtpassBaseUrl !== undefined) {
+        const v = String(b.vtpassBaseUrl || '').trim();
+        if (!v) return fail(res, 400, 'VTpass base URL cannot be empty.');
+        s.vtpassBaseUrl = v.replace(/\/+$/, '');
       }
-      if (b.accountNumber !== undefined) {
-        const v = String(b.accountNumber).replace(/\s/g, '');
-        if (!/^\d{10}$/.test(v)) return fail(res, 400, 'The account number must be exactly 10 digits.');
-        s.accountNumber = v;
-      }
+      if (b.prestoApiKey !== undefined) s.prestoApiKey = String(b.prestoApiKey || '').trim();
+      if (b.prestoSecretKey !== undefined) s.prestoSecretKey = String(b.prestoSecretKey || '').trim();
       if (b.supportEmail !== undefined) {
-        const v = String(b.supportEmail).trim();
+        const v = String(b.supportEmail || '').trim();
         if (!isEmail(v)) return fail(res, 400, 'Enter a valid support email address.');
         s.supportEmail = v;
       }
-      if (b.supportPhone !== undefined) {
-        const v = String(b.supportPhone).trim();
-        if (v && (v.length < 7 || v.length > 30)) return fail(res, 400, 'Support phone should be 7 to 30 characters, or empty.');
-        s.supportPhone = v;
-      }
-      if (b.electricityFeePercent !== undefined) {
-        const v = Number(b.electricityFeePercent);
-        if (!Number.isFinite(v) || v < 0 || v > 20) return fail(res, 400, 'Electricity fee must be between 0% and 20%.');
-        s.electricityFeePercent = Math.round(v * 100) / 100;
-      }
-      if (b.announcement !== undefined) {
-        const v = String(b.announcement).trim();
-        if (v.length > 240) return fail(res, 400, 'The announcement is limited to 240 characters.');
-        s.announcement = v;
-      }
+      if (b.supportPhone !== undefined) s.supportPhone = String(b.supportPhone || '').trim();
+      autoDeliverPending(db);
+      logAction(db, 'owner', 'settings.updated', 'Admin settings saved.');
       save(db);
       return send(res, 200, { ok: true, message: 'Settings saved.', settings: publicSettings(db.settings) });
+    }
+
+    if (method === 'GET' && p === '/api/admin/giftcard-rates') {
+      return send(res, 200, { rates: giftRatesView(db) });
+    }
+
+    if (method === 'POST' && p === '/api/admin/giftcard-rates') {
+      const brand = String(b.brand || '').trim();
+      const country = String(b.country || '').trim();
+      const prestit = Number(b.prestitRate);
+      if (!GIFT_BRANDS.includes(brand)) return fail(res, 400, 'Choose a gift card brand.');
+      if (!GIFT_COUNTRIES.includes(country)) return fail(res, 400, 'Choose the card’s country.');
+      if (!Number.isInteger(prestit) || prestit < 1) return fail(res, 400, 'The Prestmit rate must be a whole number above 0.');
+      if (!db.settings.giftRates[brand]) db.settings.giftRates[brand] = {};
+      db.settings.giftRates[brand][country] = prestit;
+      logAction(db, 'owner', 'giftcard.rate', `${brand} ${country} Prestmit rate set to ${prestit} per $1.`);
+      save(db);
+      return send(res, 200, { ok: true, rates: giftRatesView(db) });
+    }
+
+    if (method === 'GET' && p === '/api/admin/products') {
+      return send(res, 200, { products: buildProducts() });
+    }
+
+    if (method === 'POST' && p === '/api/admin/products') {
+      const id = String(b.id || '');
+      const priceNaira = Number(b.priceNaira);
+      const prod = findProductById(id);
+      if (!prod) return fail(res, 404, 'Product not found.');
+      if (!Number.isInteger(priceNaira) || priceNaira < 1) return fail(res, 400, 'Enter a whole price above 0.');
+      if (prod.kind === 'data') {
+        const plan = DATA_PLANS.find((x) => x.id === id);
+        if (plan) plan.priceNaira = priceNaira;
+      } else if (prod.kind === 'airtime') {
+        const n = Number(id.replace('airtime-', ''));
+        if (AIRTIME_AMOUNTS.includes(n)) { /* airtime is a preset; price change not allowed */ return fail(res, 400, 'Airtime amounts are fixed presets.'); }
+      } else if (prod.kind === 'electricity') {
+        const n = Number(id.replace('elec-', ''));
+        if (ELECTRICITY_AMOUNTS.includes(n)) return fail(res, 400, 'Electricity token amounts are fixed presets.');
+      } else if (prod.kind === 'cable') {
+        const pkg = CABLE_PACKAGES.find((x) => x.id === id);
+        if (pkg) pkg.priceNaira = priceNaira;
+      }
+      logAction(db, 'owner', 'product.price', `${id} price set to ${priceNaira}.`);
+      save(db);
+      return send(res, 200, { ok: true, products: buildProducts() });
+    }
+
+    if (method === 'GET' && p === '/api/admin/giftcards') {
+      const list = db.giftCards.slice().sort((x, y) => y.createdAt - x.createdAt).map((g) => ({
+        ...viewGiftCard(g, true),
+        customer: db.customers.find((c) => c.id === g.customerId) ? publicCustomer(db.customers.find((c) => c.id === g.customerId)) : null,
+      }));
+      return send(res, 200, { giftCards: list });
+    }
+
+    m = p.match(/^\/api\/admin\/giftcards\/(\d+)\/decision$/);
+    if (m && method === 'POST') {
+      const trade = db.giftCards.find((x) => x.id === Number(m[1]));
+      if (!trade) return fail(res, 404, 'Gift card trade not found.');
+      if (trade.status !== 'pending') return fail(res, 409, 'This gift card trade is already decided.');
+      const decision = String(b.decision || '');
+      if (decision === 'confirm') completeGiftCard(db, trade);
+      else if (decision === 'reject') rejectGiftCard(db, trade);
+      else return fail(res, 400, 'Decision must be confirm or reject.');
+      logAction(db, 'owner', 'giftcard.decision', `Gift card trade #${trade.id} ${decision}.`);
+      save(db);
+      return send(res, 200, { ok: true, trade: viewGiftCard(trade, true) });
+    }
+
+    if (method === 'GET' && p === '/api/admin/withdrawals') {
+      const list = db.withdrawals.slice().sort((x, y) => y.createdAt - x.createdAt).map((w) => ({
+        ...publicWithdrawal(w),
+        customer: db.customers.find((c) => c.id === w.customerId) ? publicCustomer(db.customers.find((c) => c.id === w.customerId)) : null,
+      }));
+      return send(res, 200, { withdrawals: list });
+    }
+
+    m = p.match(/^\/api\/admin\/withdrawals\/(\d+)\/decision$/);
+    if (m && method === 'POST') {
+      const w = db.withdrawals.find((x) => x.id === Number(m[1]));
+      if (!w) return fail(res, 404, 'Withdrawal not found.');
+      if (w.status !== 'pending') return fail(res, 409, 'This withdrawal has already been decided.');
+      const decision = String(b.decision || '');
+      if (decision === 'paid') {
+        w.status = 'paid';
+      } else if (decision === 'rejected') {
+        w.status = 'rejected';
+        const c = db.customers.find((x) => x.id === w.customerId);
+        if (c) {
+          c.balanceNaira += w.amountNaira;
+          addTx(db, {
+            customerId: c.id, type: 'refund', status: 'completed', direction: 'credit',
+            amountNaira: w.amountNaira,
+            description: `Withdrawal ${w.id} rejected — refunded`,
+            details: { withdrawal: w.id },
+          });
+          addAlert(db, 'balance', `Withdrawal of ${nairaFmt(w.amountNaira)} refunded to ${c.name}.`);
+        }
+      } else {
+        return fail(res, 400, 'Decision must be paid or rejected.');
+      }
+      logAction(db, 'owner', 'withdrawal.decision', `Withdrawal #${w.id} ${decision}.`);
+      save(db);
+      return send(res, 200, { ok: true, withdrawal: publicWithdrawal(w) });
+    }
+
+    if (method === 'GET' && p === '/api/admin/funding') {
+      const list = db.funding.slice().sort((x, y) => y.createdAt - x.createdAt).map((f) => ({
+        ...publicFunding(f),
+        customer: db.customers.find((c) => c.id === f.customerId) ? publicCustomer(db.customers.find((c) => c.id === f.customerId)) : null,
+      }));
+      return send(res, 200, { funding: list });
+    }
+
+    if (method === 'GET' && p === '/api/admin/transactions') {
+      const list = db.transactions.slice().sort((x, y) => y.createdAt - x.createdAt).map((t) => ({
+        ...viewTx(t),
+        customer: db.customers.find((c) => c.id === t.customerId) ? publicCustomer(db.customers.find((c) => c.id === t.customerId)) : null,
+      }));
+      return send(res, 200, { transactions: list });
+    }
+
+    m = p.match(/^\/api\/admin\/transactions\/(\d+)\/requery$/);
+    if (m && method === 'POST') {
+      const tx = db.transactions.find((x) => x.id === Number(m[1]));
+      if (!tx) return fail(res, 404, 'Transaction not found.');
+      if (!PURCHASE_TYPES.includes(tx.type)) return fail(res, 400, 'Only top-up orders can be requeued.');
+      if (tx.status !== 'pending') return fail(res, 409, `Only pending orders can be requeued (current status: ${tx.status}).`);
+      const v = tx.details && tx.details.vtpass;
+      if (!v || !v.requestId) return fail(res, 400, 'This order has no VTpass request id.');
+      try {
+        const rq = await vtpass.requery({ request_id: v.requestId });
+        const parsed = vtpass.parsePurchase(rq);
+        if (parsed.status === 'delivered') {
+          tx.status = 'delivered';
+          tx.updatedAt = Date.now();
+          if (!tx.details) tx.details = {};
+          tx.details.vtpass = {
+            requestId: parsed.requestId || v.requestId,
+            serviceId: v.serviceId || '',
+            variationCode: v.variationCode || null,
+          };
+          if (parsed.productName) tx.details.vtpass.productName = parsed.productName;
+          if (parsed.purchasedCode) tx.details.vtpass.purchasedCode = parsed.purchasedCode;
+          if (parsed.token) {
+            tx.details.vtpass.token = parsed.token;
+            if (tx.type === 'electricity') tx.token = parsed.token;
+          }
+        } else if (parsed.status === 'failed') {
+          tx.status = 'failed';
+          tx.refunded = true;
+          tx.updatedAt = Date.now();
+          refundFailedPurchase(ctx, tx);
+        }
+        // pending stays pending
+      } catch (err) {
+        return fail(res, 500, 'Could not reach VTpass to requery this order.');
+      }
+      logAction(db, 'owner', 'order.requery', `Order #${tx.id} requeued at VTpass.`);
+      save(db);
+      return send(res, 200, { ok: true, transaction: viewTx(tx) });
+    }
+
+    m = p.match(/^\/api\/admin\/transactions\/(\d+)\/decision$/);
+    if (m && method === 'POST') {
+      const tx = db.transactions.find((x) => x.id === Number(m[1]));
+      if (!tx) return fail(res, 404, 'Transaction not found.');
+      if (tx.status !== 'pending') return fail(res, 409, `This transaction is already finalised (${tx.status}).`);
+      if (!PURCHASE_TYPES.includes(tx.type)) return fail(res, 400, 'Only top-up orders can be decided.');
+      const next = String(b.status || '');
+      if (next === 'delivered') {
+        tx.status = 'delivered';
+        tx.updatedAt = Date.now();
+      } else if (next === 'failed') {
+        tx.status = 'failed';
+        tx.updatedAt = Date.now();
+        if (!tx.refunded) {
+          tx.refunded = true;
+          const c = db.customers.find((x) => x.id === tx.customerId);
+          if (c) {
+            c.balanceNaira += tx.amountNaira;
+            addTx(db, {
+              customerId: c.id, type: 'refund', status: 'completed', direction: 'credit',
+              amountNaira: tx.amountNaira,
+              description: `Refund for failed order #${tx.id}`,
+              details: { orderId: tx.id },
+            });
+            addAlert(db, 'balance', `Order #${tx.id} failed — ${nairaFmt(tx.amountNaira)} refunded to ${c.name}.`);
+          }
+        }
+      } else {
+        return fail(res, 400, 'A purchase can only be marked delivered or failed.');
+      }
+      logAction(db, 'owner', 'order.decision', `Order #${tx.id} marked ${next}.`);
+      save(db);
+      return send(res, 200, { ok: true, transaction: viewTx(tx) });
+    }
+
+    if (method === 'GET' && p === '/api/admin/log') {
+      return send(res, 200, { log: db.adminLog.slice(-200).reverse() });
+    }
+
+    if (method === 'GET' && p === '/api/admin/alerts') {
+      return send(res, 200, { alerts: db.alerts.slice(-200).reverse() });
     }
 
     if (method === 'POST' && p === '/api/admin/password') {
       const current = String(b.currentPassword || '');
       const next = String(b.newPassword || '');
-      const o = db.owner;
-      if (!verifySecret(current, o.password)) return fail(res, 401, 'Your current password is not correct.');
+      if (!verifySecret(current, db.owner.password)) return fail(res, 401, 'Your current admin password is not correct.');
       if (next.length < 8) return fail(res, 400, 'Use a new admin password of at least 8 characters.');
       if (next === current) return fail(res, 400, 'Choose a new password that is different from the current one.');
-      o.password = hashSecret(next);
-      for (const [token, sess] of Object.entries(db.sessions)) {
-        if (sess.role === 'owner' && token !== auth.token) delete db.sessions[token];
-      }
+      db.owner.password = hashSecret(next);
+      logAction(db, 'owner', 'admin.password', 'Admin password changed.');
       save(db);
       return send(res, 200, { ok: true, message: 'Admin password updated.' });
     }

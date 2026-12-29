@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DEFAULT_SETTINGS } = require('./data');
+const { DEFAULT_SETTINGS, GIFT_RATES_RAW } = require('./data');
 
 const ROOT = path.join(__dirname, '..');
 // DATA_DIR lets a hosting disk (Render, Railway, a mounted volume) hold the database outside the app folder.
@@ -13,17 +13,24 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function defaultDb() {
   return {
-    version: 1,
+    version: 2,
     owner: null,
     customers: [],
     nextCustomerNumber: 1,
-    nextIds: { customer: 1, transaction: 1, funding: 1, message: 1, promo: 1 },
+    nextIds: { customer: 1, transaction: 1, funding: 1, withdrawal: 1, giftcard: 1, otp: 1, adminlog: 1, alert: 1 },
     sessions: {},
     transactions: [],
     funding: [],
-    messages: [],
-    promos: [],
-    settings: { ...DEFAULT_SETTINGS },
+    withdrawals: [],
+    giftCards: [],
+    adminLog: [],
+    alerts: [],
+    otpChallenges: {},
+    settings: {
+      ...DEFAULT_SETTINGS,
+      spread: 5,
+      giftRates: JSON.parse(JSON.stringify(GIFT_RATES_RAW)),
+    },
   };
 }
 
@@ -48,7 +55,8 @@ function init() {
     if (db[key] === undefined) db[key] = base[key];
   }
   db.nextIds = { ...base.nextIds, ...(db.nextIds || {}) };
-  db.settings = { ...DEFAULT_SETTINGS, ...(db.settings || {}) };
+  db.settings = { ...base.settings, ...(db.settings || {}) };
+  db.settings.giftRates = { ...base.settings.giftRates, ...((db.settings && db.settings.giftRates) || {}) };
   // Drop expired sessions.
   const now = Date.now();
   for (const [token, sess] of Object.entries(db.sessions || {})) {
