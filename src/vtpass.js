@@ -101,7 +101,10 @@ const variationsCache = new Map();
 async function getVariations(serviceID) {
   if (variationsCache.has(serviceID)) return variationsCache.get(serviceID);
   const data = await vtpassFetch('GET', `/service-variations?serviceID=${encodeURIComponent(serviceID)}`, {});
-  if (!data || data.code !== '000' || !data.content || !Array.isArray(data.content.variations)) {
+  // VTpass reports the status in `code` on most endpoints, but the
+  // service-variations endpoint returns it in `response_description`.
+  const code = data && (data.code || data.response_description);
+  if (!data || String(code) !== '000' || !data.content || !Array.isArray(data.content.variations)) {
     throw new Error('Could not get variation codes');
   }
   variationsCache.set(serviceID, data.content.variations);
@@ -153,7 +156,9 @@ function parsePurchase(data) {
   if (data.code === '099') {
     return { status: 'pending', requestId: requestIdOf(data) };
   }
-  return { status: 'failed', code: data.code };
+  const errs = data.content && Array.isArray(data.content.errors) ? data.content.errors.join('; ') : '';
+  const message = [data.response_description || '', errs].filter(Boolean).join(' — ');
+  return { status: 'failed', code: data.code || '', message };
 }
 
 // Pick the variation whose amount is closest to targetNaira.

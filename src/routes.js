@@ -326,12 +326,18 @@ function buildCablePayload(ctx, tx) {
   if (!serviceID) return null;
   const variation = d.packageId ? (CABLE_VARIATION[d.packageId] || null) : null;
   if (!variation) return null; // e.g. GOtv Smallie has no VTpass variation
+  let phone = d.phone || '';
+  if (!phone) {
+    const c = findCustomerById(ctx.db, tx.customerId);
+    phone = c ? c.phone : '';
+  }
   const payload = {
     request_id: vtpass.makeRequestId(),
     serviceID: serviceID,
     billersCode: d.smartcardNumber,
     variation_code: variation,
     amount: tx.amountNaira || 0,
+    phone: phone,
   };
   if (provider === 'DSTV' || provider === 'GOtv') {
     payload.subscription_type = 'change';
@@ -401,6 +407,14 @@ function applyVtpassResult(ctx, tx, payload, parsed) {
     tx.status = 'failed';
     tx.refunded = true;
     tx.updatedAt = Date.now();
+    if (!tx.details) tx.details = {};
+    tx.details.vtpass = {
+      requestId: parsed.requestId || (payload && payload.request_id) || '',
+      serviceId: (payload && payload.serviceID) || '',
+      variationCode: (payload && payload.variation_code) || null,
+      failedCode: parsed.code || '',
+      message: parsed.message || '',
+    };
     refundFailedPurchase(ctx, tx);
   }
 }
