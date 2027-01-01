@@ -21,7 +21,7 @@ const DATA_SERVICE = {
 const DISCO_SERVICE = {
   'Ikeja Electric': 'ikeja-electric',
   'Eko Electric': 'eko-electric',
-  'Abuja Electric': 'abuja-electric',
+  'Abuja Electric (AEDC)': 'abuja-electric',
   'Port Harcourt (PHED)': 'portharcourt-electric',
   'Enugu (EEDC)': 'enugu-electric',
   'Ibadan (IBEDC)': 'ibadan-electric',

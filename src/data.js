@@ -1,10 +1,10 @@
 'use strict';
-// Catalogue for the Valore Top Up app, exactly as specified in the blueprint.
-// Prices are in naira and are editable by the owner in admin.
+// Valore Top Up catalogue and defaults — built from the blueprint.
+// All money values are whole naira.
 
 const NETWORKS = ['MTN', 'Glo', 'Airtel', '9mobile'];
 
-// DATA: all 30 days, sent to a phone number.
+// DATA: all plans last 30 days and are sent to a phone number.
 const DATA_SECTIONS = {
   MTN: [
     ['1GB', 350], ['2GB', 700], ['3GB', 1050], ['5GB', 1750], ['10GB', 3500],
@@ -25,13 +25,22 @@ const DATA_SECTIONS = {
   ],
 };
 
-// AIRTIME: sent to any number, all 4 networks.
+// AIRTIME: sent to any number on all four networks.
 const AIRTIME_AMOUNTS = [100, 200, 500, 1000, 2000];
 
-// ELECTRICITY: prepaid meter tokens.
+// ELECTRICITY: prepaid meter tokens for these 11 companies.
 const DISCOS = [
-  'Ikeja Electric', 'Eko Electric', 'Abuja Electric', 'Port Harcourt (PHED)', 'Enugu (EEDC)',
-  'Ibadan (IBEDC)', 'Jos (JED)', 'Kaduna Electric', 'Kano (KEDCO)', 'Benin (BEDC)', 'Yola (YEDC)',
+  'Ikeja Electric',
+  'Eko Electric',
+  'Abuja Electric (AEDC)',
+  'Port Harcourt (PHED)',
+  'Enugu (EEDC)',
+  'Ibadan (IBEDC)',
+  'Jos (JED)',
+  'Kaduna Electric',
+  'Kano (KEDCO)',
+  'Benin (BEDC)',
+  'Yola (YEDC)',
 ];
 const ELECTRICITY_AMOUNTS = [1000, 2000, 5000, 10000];
 
@@ -49,19 +58,20 @@ const CABLE_PACKAGES = [
   { id: 'st-basic', provider: 'Startimes', name: 'Basic', priceNaira: 4000 },
   { id: 'st-smart', provider: 'Startimes', name: 'Smart', priceNaira: 5100 },
   { id: 'st-classic', provider: 'Startimes', name: 'Classic', priceNaira: 7400 },
-].map((x) => ({ ...x, period: '1 month' }));
+].map((x) => ({ ...x, period: '1 month', basePriceNaira: x.priceNaira }));
 
-// GIFT CARD side: only these 5 brands, and only these countries.
+// GIFT CARDS: only these 5 brands and these countries.
 const GIFT_BRANDS = ['Apple / iTunes', 'Steam', 'Razer Gold', 'Amazon', 'Google Play'];
 const GIFT_COUNTRIES = ['USA', 'Global', 'UK', 'Canada', 'Australia', 'France', 'Germany', 'Italy', 'Spain', 'Netherlands'];
 
-// Prestmit rates per brand/country: [prestmitRatePerUsd, customerRatePerUsd]
+// Prestmit rate per $1 (naira) for each brand/country. Customer rate =
+// Prestmit rate minus the owner's spread percent (see customerRate()).
 const GIFT_RATES_RAW = {
-  'Apple / iTunes': { USA: [1150, 1092], Global: [1130, 1073], UK: [1120, 1064], Canada: [1120, 1064], Australia: [1120, 1064], France: [1110, 1054], Germany: [1110, 1054], Italy: [1110, 1054], Spain: [1110, 1054], Netherlands: [1110, 1054] },
-  Steam: { USA: [1200, 1140], Global: [1180, 1121], UK: [1170, 1111], Canada: [1170, 1111], Australia: [1170, 1111], France: [1160, 1102], Germany: [1160, 1102], Italy: [1160, 1102], Spain: [1160, 1102], Netherlands: [1160, 1102] },
-  'Razer Gold': { USA: [1180, 1121], Global: [1160, 1102], UK: [1150, 1092], Canada: [1150, 1092], Australia: [1150, 1092], France: [1140, 1083], Germany: [1140, 1083], Italy: [1140, 1083], Spain: [1140, 1083], Netherlands: [1140, 1083] },
-  Amazon: { USA: [1050, 997], Global: [1030, 978], UK: [1020, 969], Canada: [1020, 969], Australia: [1020, 969], France: [1010, 959], Germany: [1010, 959], Italy: [1010, 959], Spain: [1010, 959], Netherlands: [1010, 959] },
-  'Google Play': { USA: [1000, 950], Global: [980, 931], UK: [970, 921], Canada: [970, 921], Australia: [970, 921], France: [960, 912], Germany: [960, 912], Italy: [960, 912], Spain: [960, 912], Netherlands: [960, 912] },
+  'Apple / iTunes': { USA: 1150, Global: 1130, UK: 1120, Canada: 1120, Australia: 1120, France: 1110, Germany: 1110, Italy: 1110, Spain: 1110, Netherlands: 1110 },
+  Steam: { USA: 1200, Global: 1180, UK: 1170, Canada: 1170, Australia: 1170, France: 1160, Germany: 1160, Italy: 1160, Spain: 1160, Netherlands: 1160 },
+  'Razer Gold': { USA: 1180, Global: 1160, UK: 1150, Canada: 1150, Australia: 1150, France: 1140, Germany: 1140, Italy: 1140, Spain: 1140, Netherlands: 1140 },
+  Amazon: { USA: 1050, Global: 1030, UK: 1020, Canada: 1020, Australia: 1020, France: 1010, Germany: 1010, Italy: 1010, Spain: 1010, Netherlands: 1010 },
+  'Google Play': { USA: 1000, Global: 980, UK: 970, Canada: 970, Australia: 970, France: 960, Germany: 960, Italy: 960, Spain: 960, Netherlands: 960 },
 };
 
 // Card code rules: length and (for Apple) required prefix.
@@ -73,19 +83,36 @@ const GIFT_CODE_RULES = {
   'Google Play': { len: 16 },
 };
 
-// Build the data plan list with ids.
+// Build the data plan list with ids. basePriceNaira is the brand's list
+// price (used to match the VTpass bundle); priceNaira is the default
+// customer price and can be overridden by the owner in admin.
 const DATA_PLANS = [];
 for (const [network, rows] of Object.entries(DATA_SECTIONS)) {
   rows.forEach(([size, priceNaira], i) => {
-    DATA_PLANS.push({ id: `${network.toLowerCase()}-${i + 1}`, network, size, priceNaira, validity: '30 days' });
+    DATA_PLANS.push({
+      id: `${network.toLowerCase()}-${i + 1}`,
+      network,
+      size,
+      priceNaira,
+      basePriceNaira: priceNaira,
+      validity: '30 days',
+    });
   });
 }
 
-// DEFAULT_SETTINGS: owner-tunable settings. Keys are stored server-side only.
+function defaultGiftRates() {
+  const out = {};
+  for (const brand of GIFT_BRANDS) {
+    out[brand] = {};
+    for (const country of GIFT_COUNTRIES) out[brand][country] = GIFT_RATES_RAW[brand][country];
+  }
+  return out;
+}
+
 const DEFAULT_SETTINGS = {
   spread: 5,
   supportEmail: 'valoretopup@gmail.com',
-  supportPhone: '',
+  supportPhone: '', // company WhatsApp number — added later by the owner
   vtpassApiKey: '',
   vtpassSecretKey: '',
   vtpassPublicKey: '',
@@ -94,15 +121,16 @@ const DEFAULT_SETTINGS = {
   prestoSecretKey: '',
 };
 
-function customerRate(brand, country, spread) {
-  const entry = GIFT_RATES_RAW[brand] && GIFT_RATES_RAW[brand][country];
-  if (!entry) return null;
-  // customer rate = Prestmit rate minus the owner's spread percent.
-  return Math.floor((entry[0] * (100 - (Number(spread) || 0))) / 100);
+// Customer rate = Prestmit rate minus the owner's spread (rounded down).
+function customerRate(prestmitRate, spread) {
+  const p = Number(prestmitRate);
+  if (!Number.isFinite(p)) return null;
+  const s = Math.min(100, Math.max(0, Number(spread) || 0));
+  return Math.floor((p * (100 - s)) / 100);
 }
 
 module.exports = {
   NETWORKS, DATA_PLANS, AIRTIME_AMOUNTS, DISCOS, ELECTRICITY_AMOUNTS,
   CABLE_PACKAGES, GIFT_BRANDS, GIFT_COUNTRIES, GIFT_RATES_RAW, GIFT_CODE_RULES,
-  customerRate, DEFAULT_SETTINGS,
+  DEFAULT_SETTINGS, defaultGiftRates, customerRate,
 };

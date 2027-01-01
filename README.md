@@ -1,29 +1,91 @@
-# Valore Top Up
+﻿# Valore Top Up
 
-An online shop for Nigeria: mobile data, airtime, electricity tokens and cable TV top-ups, plus a gift-card side where customers sell cards to the shop for naira (Prestmit partner, owner spread).
+Valore Top Up is a Nigerian top-up shop (no physical goods).
 
-- Customer front: `public/index.html` + `public/style.css` + `public/js/app.js`
-- Owner admin console: `public/admin.html` + `public/js/admin.js`
-- Backend: `server.js` + `src/` (store, data, routes). Plain Node, no dependencies.
+- Customers can buy data, airtime, electricity tokens, and cable TV, and can sell gift cards for naira.
+- Owner has one admin console (`/admin`).
+- Backend is plain Node.js (no npm dependencies). Frontend is plain HTML/CSS/JS.
 
-## Run
+## Run locally
 
-```
+```bash
 node server.js
 ```
 
-Then open http://localhost:3000 (customer app) and http://localhost:3000/admin (owner console).
+Open:
+- Customer app: `http://localhost:3000/`
+- Owner console: `http://localhost:3000/admin`
 
-Data is stored in `data/db.json` (set `DATA_DIR` to move it).
+## Important folders
 
-## What is implemented (summary)
+- `server.js` - HTTP server, static files, security headers
+- `src/` - backend logic (`routes.js`, `data.js`, `store.js`, `vtpass.js`, `vtpassmap.js`, `notify.js`, `util.js`)
+- `public/` - frontend (`index.html`, `style.css`, `js/app.js`, `js/admin.js`)
+- `data/` - local runtime data (created automatically, gitignored)
 
-- Customers: sign up (full name, phone, password, 4-digit transaction PIN), log in (phone + password), OTP step on a new device. Purchases of ₦10,000 and above require the transaction PIN.
-- Wallet: fund via Paystack/Flutterwave/Monnify (credited only when the provider confirms; double credit prevented), withdraw, set/change transaction PIN.
-- Shop: data (MTN/Glo/Airtel/9mobile plans), airtime presets, electricity tokens (11 DISCOs), cable TV packages (DSTV/GOtv/Startimes).
-- Orders are PENDING until VTpass keys are set (then auto-delivered).
-- Gift cards: only 5 brands (Apple / iTunes, Steam, Razer Gold, Amazon, Google Play), 10 countries, code rules (Apple 16 chars starting with X, Steam 15, Razer Gold 14, Amazon 14, Google Play 16), duplicate codes rejected; code sales go through Prestmit once keys are set; photo sales wait for owner confirmation. Customer payout = customer rate × face value × quantity; owner commission = (Prestmit rate − customer rate) × face value × quantity. Spread (default 5%) is settable in admin.
-- Admin: email-only sign-in (one-time setup first), exact error "That is not the admin email." for wrong email, pause after 2 wrong passwords (verification code step), gift card trades with commission, set spread, change rates/prices, save VTpass and Prestmit keys (stored server-side, masked in API), confirm/reject photo sales, mark withdrawals paid, wallet fundings, admin action log, alerts.
-- Security: hashed passwords/PINs (scrypt), OTP challenges for new-device login and admin pause, login lock after repeated wrong attempts, admin action log, owner alerts (big withdrawals, balance changes, repeated failed sign-ins).
+## Data storage
 
-See API.md for the endpoint list.
+- Default DB file: `data/db.json`
+- Uploaded gift-card photos: `data/uploads/`
+- Set `DATA_DIR=/path/to/folder` to store DB/uploads on a persistent disk (Railway volume, etc.).
+
+## Environment variables
+
+### App / storage
+- `PORT` - server port (default `3000`)
+- `HOST` - bind host (default `0.0.0.0`)
+- `DATA_DIR` - persistent data folder
+
+### VTpass (top-ups)
+- `VTPASS_API_KEY`
+- `VTPASS_SECRET_KEY`
+- `VTPASS_PUBLIC_KEY`
+- `VTPASS_BASE_URL` (sandbox: `https://sandbox.vtpass.com/api`, live: `https://vtpass.com/api`)
+
+If VTpass env keys are set, they take priority over keys saved in admin settings.
+
+### Funding webhooks (wallet credit)
+Wallet is credited **only** by a signed provider webhook. No manual credit.
+
+- `PAYSTACK_SECRET_KEY` (Paystack `x-paystack-signature`, HMAC SHA512)
+- `FLUTTERWAVE_WEBHOOK_HASH` (Flutterwave `verif-hash`)
+- `MONNIFY_SECRET_KEY` (Monnify `monnify-signature`, HMAC SHA512)
+
+Webhook URLs:
+- `POST /api/webhooks/paystack` (or `/api/payments/webhook/paystack`)
+- `POST /api/webhooks/flutterwave` (or `/api/payments/webhook/flutterwave`)
+- `POST /api/webhooks/monnify` (or `/api/payments/webhook/monnify`)
+
+### Email (admin pause verification code)
+- `RESEND_API_KEY`
+- `MAIL_FROM` (optional)
+- `RESEND_API_URL` (optional, for testing)
+
+### SMS (customer new-device code)
+- `TERMII_API_KEY`
+- `TERMII_SENDER_ID`
+- `TERMII_CHANNEL` (optional, default `generic`)
+
+## What is built
+
+- Customer sign up/login (phone + password), 4-digit transaction PIN.
+- New-device login OTP step (SMS when configured; honest fallback when not configured).
+- Wallet funding requests + signed webhook confirmation (idempotent, no double credit).
+- Purchases: data, airtime, electricity, cable TV (charged from wallet).
+- Purchases of ₦10,000+ require transaction PIN.
+- VTpass integration: live when configured; orders stay pending/manual when not configured.
+- Gift cards (5 brands, 10 countries): code/photo sale submission, exact payout preview, duplicate code block, owner confirm/reject, commission tracking. Code sales are **not** auto-credited without real Prestmit confirmation.
+- Admin (owner only): one-time setup, email-only login, exact wrong-email error, 2 wrong passwords -> pause + emailed 6-digit code, settings/prices/rates, orders/funding/withdrawals/customers/alerts/action log.
+
+## Honest "not connected yet" behavior
+
+- No VTpass keys: top-up orders are recorded as pending/manual (not fake-delivered).
+- No Prestmit connection: gift-card code/photo sales stay pending for owner review.
+- No email service: admin pause cannot send code (pause still applies; message is honest).
+- No SMS service: new-device login uses a safe fallback code response (customer flow only; admin codes are never shown).
+- No payment provider keys: funding request creation for that provider is refused with a clear message.
+
+## Notes
+
+- Do not commit `data/`, `.env`, or secrets.
+- See `API.md` for endpoint details.

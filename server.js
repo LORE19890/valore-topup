@@ -16,11 +16,11 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
+  '.svg': 'image/svg+xml; charset=utf-8',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
-  '.webmanifest': 'application/manifest+json',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
 const SECURITY_HEADERS = {
@@ -64,16 +64,7 @@ function readBody(req) {
   });
 }
 
-function serveStatic(req, res, pathname) {
-  let rel = decodeURIComponent(pathname);
-  if (rel === '/') rel = '/index.html';
-  if (rel === '/admin' || rel === '/admin/') rel = '/admin.html';
-  const file = path.normalize(path.join(PUBLIC_DIR, rel));
-  if (!file.startsWith(PUBLIC_DIR + path.sep) && file !== path.join(PUBLIC_DIR, 'index.html')) {
-    res.writeHead(403, { 'content-type': 'text/plain' });
-    res.end('Forbidden');
-    return;
-  }
+function sendFile(req, res, file) {
   fs.stat(file, (err, stat) => {
     if (err || !stat.isFile()) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
@@ -83,12 +74,34 @@ function serveStatic(req, res, pathname) {
     const ext = path.extname(file).toLowerCase();
     const headers = {
       'content-type': MIME[ext] || 'application/octet-stream',
+      'content-length': stat.size,
       'cache-control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
     };
     res.writeHead(200, headers);
     if (req.method === 'HEAD') { res.end(); return; }
     fs.createReadStream(file).pipe(res);
   });
+}
+
+function serveStatic(req, res, pathname) {
+  let rel;
+  try {
+    rel = decodeURIComponent(pathname);
+  } catch {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+    return;
+  }
+  if (rel === '/') rel = '/index.html';
+  if (rel === '/admin' || rel === '/admin/') rel = '/admin.html';
+  if (rel === '/favicon.ico') rel = '/favicon.svg';
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!file.startsWith(PUBLIC_DIR + path.sep) && file !== path.join(PUBLIC_DIR, 'index.html')) {
+    res.writeHead(403, { 'content-type': 'text/plain' });
+    res.end('Forbidden');
+    return;
+  }
+  sendFile(req, res, file);
 }
 
 async function onRequest(req, res) {
@@ -104,6 +117,7 @@ async function onRequest(req, res) {
 
   if (pathname.startsWith('/api/')) {
     let body = null;
+    let rawBody = '';
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
       const type = String(req.headers['content-type'] || '');
       if (!type.includes('application/json')) {
@@ -112,8 +126,8 @@ async function onRequest(req, res) {
         return;
       }
       try {
-        const raw = await readBody(req);
-        body = raw ? JSON.parse(raw) : {};
+        rawBody = await readBody(req);
+        body = rawBody ? JSON.parse(rawBody) : {};
       } catch (err) {
         if (err.status === 413) {
           res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' });
@@ -127,7 +141,7 @@ async function onRequest(req, res) {
     }
     const db = store.init();
     const ctx = {
-      req, res, method, path: pathname, query: url.searchParams, body, db,
+      req, res, method, path: pathname, query: url.searchParams, body, rawBody, db,
       save: store.save,
       cookies: parseCookies(req.headers.cookie),
       secure: String(req.headers['x-forwarded-proto'] || '').includes('https'),

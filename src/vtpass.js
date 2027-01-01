@@ -183,10 +183,15 @@ function variationCodeOf(v) {
   return v.variation_code || v.code || v.variationId || v.variation_id || null;
 }
 
+function clearCache() {
+  variationsCache.clear();
+}
+
 module.exports = {
   envSettings,
   setSettings,
   isConfigured,
+  clearCache,
   makeRequestId,
   getVariations,
   pay,
